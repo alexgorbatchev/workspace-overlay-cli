@@ -1,7 +1,7 @@
 //! Developer fixture command; the filesystem and Git implementation is shared.
-use crate::{Result, VERSION, help_options, parse};
+use crate::{Result, SKILL, VERSION, parse};
 use cli_command_kit::{
-    Mode,
+    HelpOptions, Mode,
     clap::{
         Arg, ArgAction, Command,
         builder::{OsStringValueParser, TypedValueParser},
@@ -31,16 +31,29 @@ pub fn run(
                 .short('v')
                 .action(ArgAction::SetTrue)
                 .help("Print the raw version"),
-        );
-    let root = cli_command_kit::setup(root, mode, &help_options())?;
-    let Some(matches) = parse(&root, args, output)? else {
+        )
+        .subcommand(Command::new("skill").about("Print the workspace-overlay usage skill"));
+    let root = cli_command_kit::setup(root, mode, &HelpOptions::default())?;
+    let mut help = Vec::new();
+    let Some(matches) = parse(&root, args, &mut help)? else {
+        if mode == Mode::Agent {
+            writeln!(
+                output,
+                "ALERT: Agents must read `AGENT=1 workspace-overlay-fixture skill` before using this tool."
+            )?;
+        }
+        output.write_all(&help)?;
         return Ok(());
     };
     if matches.get_flag("version") {
         writeln!(output, "{VERSION}")?;
         return Ok(());
     }
-    if cli_command_kit::write_skill(&matches, &help_options(), output)? {
+    if cli_command_kit::write_completion(&root, &matches, output)? {
+        return Ok(());
+    }
+    if matches.subcommand_name() == Some("skill") {
+        output.write_all(SKILL.as_bytes())?;
         return Ok(());
     }
     let directory = matches

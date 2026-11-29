@@ -55,6 +55,7 @@ fn developer_runner_exposes_offline_help_skill_and_raw_version() {
             vec!["help"],
             vec!["help", "help"],
             vec!["help", "skill"],
+            vec!["help", "completion"],
         ] {
             let output = Command::new(env!("CARGO_BIN_EXE_workspace-overlay-fixture"))
                 .args(arguments)

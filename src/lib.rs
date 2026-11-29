@@ -3,7 +3,7 @@ pub mod fixture;
 pub mod prompt;
 pub mod signals;
 use cli_command_kit::{
-    HelpOptions, Mode,
+    HelpOptions, Mode, SkillSource,
     clap::{
         Arg, ArgAction, Command,
         builder::{OsStringValueParser, TypedValueParser},
@@ -82,7 +82,10 @@ pub fn report(mut error: Error, output: &mut impl Write) -> io::Result<()> {
 
 pub fn help_options() -> HelpOptions {
     HelpOptions {
-        skill: Some(SKILL.into()),
+        skill: Some(
+            SkillSource::new("alexgorbatchev/workspace-overlay-cli-rust", "main")
+                .expect("the fixed skill source names a GitHub repository"),
+        ),
         ..HelpOptions::default()
     }
 }
@@ -149,7 +152,15 @@ pub fn run(
         writeln!(output, "{VERSION}")?;
         return Ok(());
     }
-    if cli_command_kit::write_skill(&matches, &help_options(), output)? {
+    if cli_command_kit::write_completion(&root, &matches, output)? {
+        return Ok(());
+    }
+    if let Some(skill) = matches.subcommand_matches("skill") {
+        if skill.subcommand_name().is_some() {
+            cli_command_kit::write_skill(&root, &matches, &help_options(), output)?;
+        } else {
+            output.write_all(SKILL.as_bytes())?;
+        }
         return Ok(());
     }
     let Some(("overlay", group)) = matches.subcommand() else {

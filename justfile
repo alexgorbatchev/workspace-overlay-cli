@@ -1,44 +1,79 @@
+mod workspace_overlay 'crates/workspace-overlay/justfile'
+
+set dotenv-load := false
+
+default:
+    @just --list
+
+# Prepare development dependencies
+setup:
+    rustup component add clippy rustfmt llvm-tools-preview
+    command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
+    cargo fetch --locked
+
 build:
-    go build -trimpath -o bin/workspace-overlay ./cmd/workspace-overlay
+    cargo build --package workspace-overlay-cli --release --bins --locked
+    mkdir -p bin
+    cp target/release/workspace-overlay target/release/workspace-overlay-fixture bin/
 
 # Build and register a protected workspace-overlay development override
 dev-bootstrap $dotfiles_dir=(env_var("HOME") / ".dotfiles"):
-    base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)" && revision="$(git rev-parse --short HEAD 2>/dev/null || echo dev)" && go build -trimpath -ldflags="-X main.version=999.0.0-dev--${base#v}+$revision" -o bin/workspace-overlay ./cmd/workspace-overlay
+    base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)" && revision="$(git rev-parse --short HEAD 2>/dev/null || echo dev)" && WORKSPACE_OVERLAY_VERSION="999.0.0-dev--${base#v}+$revision" cargo build --package workspace-overlay-cli --release --bin workspace-overlay --locked
+    mkdir -p bin
+    cp target/release/workspace-overlay bin/
     bun run ./scripts/devBootstrap.ts
 
+# Serve the shared verification workspace
 run *args:
-    go run ./cmd/fixture dev-workspace
-    go run ./cmd/workspace-overlay overlay mount --config dev-workspace/workspace-overlay.toml --replace {{ args }}
+    cargo run --package workspace-overlay-cli --bin workspace-overlay-fixture --locked -- dev-workspace
+    cargo run --package workspace-overlay-cli --bin workspace-overlay --locked -- overlay mount --config dev-workspace/workspace-overlay.toml --replace {{ args }}
 
 stop *args:
-    go run ./cmd/workspace-overlay overlay unmount --config dev-workspace/workspace-overlay.toml {{ args }}
+    cargo run --package workspace-overlay-cli --bin workspace-overlay --locked -- overlay unmount --config dev-workspace/workspace-overlay.toml {{ args }}
 
 status *args:
-    go run ./cmd/workspace-overlay overlay status --config dev-workspace/workspace-overlay.toml {{ args }}
-
-test-local *args:
-    go test -race -v -run TestE2ELocalWorkspace ./cmd/workspace-overlay {{ args }}
+    cargo run --package workspace-overlay-cli --bin workspace-overlay --locked -- overlay status --config dev-workspace/workspace-overlay.toml {{ args }}
 
 cli *args:
-    go run ./cmd/workspace-overlay {{ args }}
+    cargo run --package workspace-overlay-cli --bin workspace-overlay --locked -- {{ args }}
 
 run-ai *args:
-    AGENT=1 go run ./cmd/workspace-overlay {{ args }}
+    AGENT=1 cargo run --package workspace-overlay-cli --bin workspace-overlay --locked -- {{ args }}
+
+# Exercise disposable real workspaces without resetting an edited dev-workspace.
+test-local *args:
+    cargo test --package workspace-overlay-cli --test runtime --locked -- {{ args }}
 
 test-bootstrap:
     bun test ./scripts/devBootstrap.test.ts
 
-test: (test-mode "0") (test-mode "1")
+[private]
+_test:
+    cargo test --package workspace-overlay-cli --all-targets --locked
+    cargo test --package workspace-overlay-cli --doc --locked
 
 [private]
-test-mode agent:
-    bash scripts/test-mode.sh "{{ agent }}"
+_fmt-check:
+    cargo fmt --package workspace-overlay-cli -- --check
 
-lint:
-    go mod tidy -diff
-    go vet ./...
-    golangci-lint run ./...
+[private]
+_lint:
+    cargo clippy --package workspace-overlay-cli --all-targets --locked -- -D warnings
 
-# Prepare dependencies and generated assets for local development
-setup:
-    go mod download
+coverage:
+    cargo llvm-cov --package workspace-overlay-cli --exclude-from-report workspace-overlay --all-targets --locked --fail-under-lines 90
+
+check: _fmt-check _lint _test coverage
+    just workspace_overlay check
+
+test: _test
+    just workspace_overlay test
+
+lint: _lint
+    just workspace_overlay lint
+
+fmt:
+    cargo fmt --package workspace-overlay-cli --package workspace-overlay
+
+fmt-check: _fmt-check
+    just workspace_overlay fmt-check

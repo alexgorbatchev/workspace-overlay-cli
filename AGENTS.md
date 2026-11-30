@@ -1,106 +1,50 @@
+---
+created_on: 2026-10-14 21:55
+last_modified: 2026-11-30 15:20
+status: current
+---
+
 # workspace-overlay-cli
 
-Go FUSE CLI tool that serves layered workspace overlays over project backing directories.
+Linux CLI consumer of the internal `crates/workspace-overlay` package in this repository's Cargo workspace. Keep filesystem, Git, mount and registry behavior in that library.
 
 ## Commands
-- Build: `just build` (writes `bin/workspace-overlay` with source paths removed)
-- Dev bootstrap: `just dev-bootstrap` (builds and registers a protected local development binary through `dotfiles tool dev use`; optional argument selects the dotfiles project). Requires a dotfiles CLI with development override support. Use `dotfiles tool dev off workspace-overlay` in that project to resume managed releases.
-- Bootstrap script tests: `just test-bootstrap` (Bun process-boundary checks; release payloads remain unchanged).
-- Dev: `just run [--project name]` (shared fixtures in `dev-workspace`, all projects and worktrees by default)
-- Stop: `just stop [--project name]`
-- Status: `just status [--project name]`
-- Test: `just test` (runs every package with `AGENT=0` and `AGENT=1`, each with the race detector and 90% coverage gate; always runs fresh, because a result replayed from the test cache carries coverage blocks of sources that have since changed); `go test -race -cover ./...` runs the tests without the gate. Mode-specific tests select `AGENT` explicitly instead of inheriting the invoking shell's mode.
-- Test local / E2E: `just test-local`
-- Benchmark FUSE operations: `go test ./internal/overlayfs -run '^$' -bench '^BenchmarkOperations/' -benchmem` (compares 29 workloads on native files and real mounts with broad and restricted globs; requires `/dev/fuse`). Include both `readdir` and `readdir_stat` when changing enumeration, and `stat_deep` when changing directory attributes. `BenchmarkMetadata` measures handlers without kernel dispatch; `BenchmarkConcurrentMetadata` measures parallel handlers with one hot file and a 128-file working set.
-- Lint: `just lint` (`go mod tidy -diff`, `go vet ./...`, and `golangci-lint run ./...`; CI pins golangci-lint 2.11.4)
-- CI: `.github/workflows/ci.yml` runs on pushes and pull requests to `main`: `go mod tidy -diff`, build, vet, `just test` in both modes with coverage gates, and golangci-lint.
-- Release: push an annotated `vX.Y.Z` tag. `.github/workflows/release.yml` repeats the CI checks and then publishes Linux amd64 and arm64 archives through GoReleaser (`.goreleaser.yml`), which sets `main.version` to the tag’s version. Check a configuration change with `goreleaser check` and `goreleaser release --snapshot --clean`, and update the download URL in the README’s `# Installation` for the new version.
-- Run: `go run ./cmd/workspace-overlay <args>` or `just cli <args>`
-- Run AI: `AGENT=1 go run ./cmd/workspace-overlay <args>` or `just run-ai <args>`
+
+- Prepare dependencies: `just setup`.
+- Build release binaries: `just build`; outputs `bin/workspace-overlay` and developer helper `bin/workspace-overlay-fixture`.
+- Dev bootstrap: `just dev-bootstrap` (builds a binary stamped `999.0.0-dev--<release>+<sha>` through `WORKSPACE_OVERLAY_VERSION` and registers it with `dotfiles tool dev use`; optional argument selects the dotfiles project). Use `dotfiles tool dev off workspace-overlay` in that project to resume managed releases. Test the script with `just test-bootstrap`.
+- Run: `just cli overlay status`; compact mode: `just run-ai overlay status`.
+- Reusable demonstration workspace: `just run`, `just status`, `just stop`; `just run --project alpha` narrows the foreground session.
+- Native disposable end-to-end tests: `just test-local`.
+- All target and documentation tests: `just test`.
+- Formatting: `just fmt`.
+- Strict formatting, Clippy, tests and line coverage: `just check`.
+- CI (`.github/workflows/ci.yml`) runs `just check` for pull requests and pushes to `main`.
+- Release: set the version in `Cargo.toml`, update the README download URLs, and push an annotated `vX.Y.Z` tag with release notes. `.github/workflows/release.yml` repeats the CI checks and publishes static Linux amd64 and arm64 archives named `workspace-overlay_<version>_linux_<arch>.tar.gz` with `checksums.txt`.
 
 ## Setup
-- Requires Linux with accessible `/dev/fuse` and the `git`, `findmnt`, and `fusermount3` commands on `PATH`. `fuser` (psmisc) names the processes that keep a mount busy; the tests need it.
-- Pre-mount directory handles (`os.OpenRoot`) keep the backing project accessible under the mount.
-- Copy `workspace-overlay.example.toml` into the workspace as `workspace-overlay.toml` and adjust its project and source paths. Runtime configuration and overlay data belong to that workspace.
 
-## Conventions
-- Layout: `cmd/workspace-overlay` only wires commands and embeds `SKILL.md`. Code lives in `internal/` by responsibility: `config` (TOML), `overlayfs` (merged view and FUSE nodes), `session` (mounting, worktrees, recovery), `holder` (finding and stopping the processes that keep a mount busy), `registry` (state files), `gitexclude`, `fixture`, `pathname`, `gitrepo`, `subprocess` (external commands), `logged`. `internal/scratch` is test support and is excluded from the coverage gate.
-- Module path: `github.com/alexgorbatchev/workspace-overlay-cli`. Group imports as standard library, third-party, then this module (`goimports -local github.com/alexgorbatchev/workspace-overlay-cli`).
-- `overlayfs` tests mount a view directly with `View.Mount`; only `session` tests go through `Mount`, the registry and Git exclusions.
-- Keep README usage focused on operating the background utility; omit sample terminal output blocks.
-- Command hierarchy uses subject-first noun-verb structure (`workspace-overlay overlay <mount|unmount|status>`).
-- Embedded skill contract: `workspace-overlay skill` prints `cmd/workspace-overlay/SKILL.md` verbatim; keep `SKILL.md` synchronized in the same change as any command, flag, default, environment, output, or side-effect change.
-- Dual-mode output: `AGENT=1` prefixes help screens with `ALERT: Agents must read \`AGENT=1 workspace-overlay skill\` before using this tool.`.
-- Merge project backing bytes first, then matching overlays in TOML declaration order. Only text files are joined end-to-end; when a path has copies in multiple layers and at least one is binary, reading returns an explanation of the collision and writes are rejected. Merge directories recursively. Put source skills in `.agents/skills/`.
-- Writable overlay: edits persist into the most-specific contributing layer; earlier contributions must remain intact. Atomic editor save-and-rename strips prefix bytes in `prepareSave` (`internal/overlayfs`).
-- Dynamic Git exclusions: overlay-only files are recorded in `.git/info/exclude` under managed marker blocks using advisory file locks (`syscall.Flock`).
-- Only project text is unmarked: `View.document` lays out every marked file that the project has no copy of, and that two or more overlays supply, as an empty project section followed by each overlay in markers. A first overlay shown bare would read as the project's own text, and edits above the markers would land in that overlay's source.
-- Removed project copies: `View.vacate` remembers a marked document whose project copy was unlinked through the mount, and `View.document` then lays it out with an empty project section ahead of the overlay sections, each marked. `mergedFile.commit` turns text written into that section back into the project copy (`View.restore`). This is what makes a remove-and-rewrite save, Vim's when it does not write in place, land every section in its source; keep reads, sizes, and writes on the same layout.
-- Marker rules: `preparePlan` gives every view the configured `[[markers]]` followed by `overlayfs.DefaultMarkerRules()`, and the first matching rule applies, so a configuration without markers still marks the common text formats. In a marked document, text before the first marker is the project's and text after a section's end marker joins that section (`parseMarkedDocument`); nothing written is dropped.
-- Every way of saving a marked document ends in `View.saveSections`: `mergedFile.commit` for writes in place and `prepareSave` plus `Rename` for a temporary file renamed over it, where the renamed file carries the last section and the others are saved after the rename succeeds.
-- The kernel truncates a file opened with `O_TRUNC` by path, without the file handle, after opening it. `node.Setattr` passes that size change to the merged files open for writing at the path (`View.writers`), or shorter content would be saved with the end of the old.
-- Git callers see only the project layer, and `Create` follows that: an overlay file of the same name is not in the way, and the new file goes into the project.
-- Merged files report one link per contributing layer (`Nlink`), in `node.Getattr` and in `mergedFile`: editors that preserve hard links, Vim and Neovim by default, then write in place.
-- Overlay source files and directories cannot be deleted through project or worktree mounts. Preserve ordinary project deletion and writable overlay edits, including atomic editor saves.
-- State files (mount registry, owner lock, stop request) live under `$XDG_STATE_HOME/workspace-overlay/` (default `~/.local/state/workspace-overlay/`) and are removed on a clean stop. The owner deletes its lock file while still holding the lock, and `registry.Acquire` retries when the file it locked is no longer the one on disk; every test package calls `scratch.Main` from `TestMain`, which keeps `TMPDIR` inside `.tmp/`, honors a recipe-owned subtree there, and gives each test process its own `XDG_STATE_HOME` under that temporary root, removed when the process exits and shared with child processes it starts. Each test mode owns a unique scratch directory; its runner stops test children, detaches only its own `fuse.workspace-overlay` mounts, and removes that directory on exit or interruption.
-- Entries created through a mount inside an overlay directory stay removable for that mount session while existing overlay sources stay protected. Atomic editor saves write to a temporary name and rename over the final layer.
-- Unsupported worktrees (inside another mount target, containing an overlay source, or already mounted) are skipped with a message on stderr and retried after unregistration and re-registration; projects and other worktrees keep running. A skipped or hand-unmounted worktree is released when fsnotify reports its `worktrees/<name>` registration removed or renamed, or when a listing no longer shows it.
-- Run external commands through `subprocess.Output` or `subprocess.CombinedOutput`: a command killed because its context ended reports the context's error, and `stopped` in `internal/session` keeps such interruptions out of reported errors while cleanup failures still surface.
-- `run(args, stdout, stderr)` is the testable entrypoint. `TestGuideDocumentsEveryCommandAndFlag` fails when `SKILL.md` misses a command or flag.
-- Configure ordered overlays and projects through `workspace-overlay.toml`; `--config` selects a file, otherwise discover it in ancestors of the current directory. Relative paths resolve from the directory that holds the file, with symbolic links in that directory's path resolved. A configuration file that is itself a symbolic link is not followed (`located` in `internal/config`), so a workspace can link to a configuration kept elsewhere and still name its projects from its own root.
-- Watch Git common metadata and overlay sources through fsnotify using native backing directory handles. Reconcile registered worktrees after debounced events and use a slow fallback scan for missed events.
-- The user approved go-fuse/v2, Cobra, cobra-help-tree/v4, fsnotify, go-toml/v2, doublestar, and tablewriter (human-mode tables) dependencies.
-- The root module replaces go-fuse v2.11.0 with `third_party/go-fuse`; provenance, path-stat routing, and passthrough reference ownership are documented in `third_party/go-fuse/PATCHES.md`. Preserve explicit descriptor stats, the unlinked-inode handle fallback, and per-handle passthrough eligibility when changing its bridge. Run its regression tests separately; the root module's `./...` does not include nested modules.
-- Busy unmounts: every unmount goes through `release` in `internal/session`. When processes use the mount, the error (`BusyError`) names each one with its PID, command, and working directory, for `overlay unmount`, `--replace`, and a stopped `overlay mount` alike. In human mode with stdin and stderr on a terminal, `confirmStop` in `cmd/workspace-overlay` shows them as a table and asks whether to stop them and unmount again; never ask in agent mode or without a terminal.
-- Limit each PID row in the busy-unmount table to five content lines; mark omitted text with an ellipsis.
-- Find those processes only with `holder.Find`, which runs `fuser --ismountpoint --mount`, and only for a target that is an overlay mount: without the mount-point check, a path on an ordinary disk names every process on that disk, and the next step stops them.
-- Keep the repository self-contained; integration tests create temporary projects and worktrees instead of relying on sibling fixtures. `internal/session/example_config_test.go` exercises the shipped configuration with mounted reads and writes.
-- Keep the CLI checkout at its current location until the user requests relocation.
-- Generate live verification projects through `fixture create`; share embedded fixture data with integration tests and retain edits across restarts. Use mock names `alpha`, `beta`, and `workspace` in fixtures and examples.
+- Use Rust, Cargo, just and cargo-llvm-cov with LLVM tools. Runtime tests require Linux, accessible `/dev/fuse`, Git, findmnt, flock, fusermount3 and psmisc fuser.
+- The workspace contains the CLI and `crates/workspace-overlay`; shared dependencies outside this repository remain native path dependencies. Scope formatters to the affected package.
+- The last Go revision is on the `go-legacy` branch. Existing configurations, state records and Git exclusion blocks written by it must keep working.
+- Keep development builds local; never replace release or dotfiles shim payloads through development recipes.
+- Windows and macOS are not targets: the runtime is Linux FUSE.
 
-## Gotchas
-- Mount workers report completion without closing backing handles. The session owner closes the view and Git exclusions when removing the completed mount from its active set; reconciliation can still use those handles before consuming completion.
-- Mount replacement: an active overlay requires `--replace` to unmount and remount cleanly; refusing to unmount non-overlay filesystems.
-- Worktrees share Git metadata: all backing and Git exclude handles are opened before mounting any target.
-- Worktrees use the original configured overlay sources; do not create per-worktree `.ai` symlinks.
-- Home directory paths: paths inside `~` are abbreviated with `~/` in status and mount output.
-- Worktree listings fail in passing: Git writes a new worktree's files one after another and `git worktree list` exits 128 while one is half written (an empty `commondir`, for example). A failed listing is taken again up to `listingAttempts` times before it counts: `discoverWorktrees` waits between attempts, while `projectRunner.loop` schedules the next one on its timer so that a stop request never waits for it; `failing` in `internal/session/interruption_test.go` reproduces the failure.
-- `TestE2ELocalWorkspace` creates a fresh test-owned fixture under the isolated scratch root; it never reads, restores, or cleans the interactive `dev-workspace`. Its Git commits carry their own identity, because CI runners have none. Its mount owner runs in a child test process that shares the parent's isolated state; cleanup sends TERM, allows five seconds before KILL, joins it, and unmounts before removing the owned fixture. Unexpected owner errors fail the test. An owner that cannot be joined, or a failed unmount, preserves the fixture instead of deleting files still in use.
-- Shared memory mapping: a test that maps a mounted file into memory must do so from a child process, because a page fault on a mount served by the same process can deadlock it (see `TestSharedMappingOfProjectFile`).
-- Session tests never wait for the watcher with a fixed sleep: `awaitReconcile` in `internal/session/watcher_test.go` registers a worktree and waits for its mount, which proves a reconcile ran after the call. `stall` in `internal/session/interruption_test.go` makes one external command hang so a test can stop the session while it runs.
-- Never touch a served mount from the serving process: a process killed while one of its threads is inside a file operation on a mount it serves can never exit, because the request waits for an answer only that process could give (a stuck one is released with `echo 1 > /sys/fs/fuse/connections/<id>/abort`). So `View.Mount` leaves out go-fuse’s `Server.WaitMount`, which opens a file on the new mount; a running session inspects its project through the directory opened before mounting (`projectRunner.targets`) and asks `findmnt` which file system holds a candidate worktree before looking at it (`holdingType`). `TestKilledOwnerAlwaysExits` kills an owner inside the first millisecond after its mounts appear.
-- Tests do read mounts served by their own process, and must prepare each one first or the Go runtime can lock up on its first open: `overlayfs` tests call `Server.WaitMount` in `mountedProject`, `session` tests go through `waitMount` or `selfReadable`. A missed site hangs deterministically under `GOMAXPROCS=1 go test ./internal/overlayfs/ ./internal/session/`.
-- Processes started by a mount-serving test must enter that mount after exec. `exec.Cmd.Dir` changes directories before exec while vfork suspends the parent's Go processor; a FUSE permission request then deadlocks with `GOMAXPROCS=1`. `occupy` in `internal/session/busy_test.go` execs a shell first and waits until it has entered the mount and execed `sleep`.
-- Git tracking: when the caller is Git, FUSE serves project backing bytes directly so Git status remains clean and Git branch checkouts succeed.
-- Metadata caching must preserve the caller-dependent view: kernel entries, attributes, and failed lookups are shared across callers. Cache only caller-invariant results, accounting for future overlay contributions; a blanket timeout is unsafe.
-- Directory attribute caching requires a native watch on the directory itself, acquired before reading attributes: a parent watch misses child mutations that change the directory's size, timestamps, and link count. Invalidation, eviction, and overflow recovery must flush the watched inode's own attributes even when it has no tracked child entries.
-- Native data caching revalidates the opened descriptor's identity, size, mtime, and ctime on each open, with backing-directory notifications invalidating cached pages. Data pages outlive metadata TTLs: watch eviction, watcher failure, and subtree invalidation must also cover cached child inodes whose entry records expired. Passthrough additionally requires a namespace that overlays cannot supply and an unchanged backing identity.
-- Metadata watch capacity is recycled asynchronously. Kernel invalidations can wait for FUSE requests, so eviction and mutation notifications run outside request locks on the cache worker. Remove a watch before making its capacity available, so an aliased replacement cannot lose its watch. Cache shutdown disables acquisition under the cache lock before joining the worker and closing directory handles. Target affected paths and descendants; preserve unrelated entries during project mutations and overlay reconciliation.
-- Keep native event intake independent of FUSE notifications and cache/request locks. Coalesce operations per path in bounded memory; kernel or pending-event overflow pauses cache reuse, replaces the watcher, verifies directory identities, rearms native handles, and flushes entries and pages before resuming. Rearm before flushing so held descriptors retain notification coverage. Shutdown joins both the notification worker and its event collector.
-- Caller-identity tests lock their goroutine to its OS thread and change `/proc/thread-self/comm`: FUSE identifies the calling thread, so changing only the process leader's name does not identify requests from another thread. Keep earlier callers' handles open to exercise path stats alongside descriptor stats.
+## CLI boundaries
 
-## Live verification
-- Run `just run` to create or reuse `dev-workspace` and mount `alpha`, `beta`, and `.workspaces/one/{alpha,beta}` within that workspace. Use `just status` and `just stop` from another terminal. Optional `--project alpha` selects one project.
-- Integration tests use `fixture.Create` and the embedded `internal/fixture/testdata/workspace/` data, including the shipped example configuration. Fixture Git commands disable hooks and signing and exclude inherited `GIT_*` overrides.
-- Append to `dev-workspace/alpha/AGENTS.md`; verify the final contribution in `dev-workspace/.ai/alpha/AGENTS.md` and a fresh read from `dev-workspace/.workspaces/one/alpha/AGENTS.md`. Nested colliding notes are at `docs/nested/notes.md`; shared and project skills appear in `.agents/skills/`.
-- Add another worktree while mounted with `git -C dev-workspace/alpha worktree add -b live-check ../.workspaces/two/alpha main`; `just status` should include it after watcher reconciliation. Stop overlays before `git worktree remove`.
-- Verification workspace files are ignored under `dev-workspace/`. Stop removes managed exclusions and mounts; retain fixture edits and Git history for subsequent starts. Failed initialization retains an incomplete directory and refuses reuse rather than overwriting it.
-- Run `just test-local` to run automated end-to-end integration tests exercising real mounts, Git status, two-way writes, and unmount against a fresh test-owned fixture.
-- For a real workspace use `just cli overlay mount --config path/to/workspace-overlay.toml` instead of the fixture recipes.
+- Preserve subject-first `overlay mount`, `overlay unmount`, `overlay status`, root raw `--version` / `-v` and embedded `skill`. The source project's explicit embedded-guide contract overrides generic CLI skill-install output guidance.
+- Keep the guide at `skills/workspace-overlay/SKILL.md` as the only text source; embed it with `include_str!`. Synchronize it in the same change as commands, arguments, flags, defaults, environment, output or side effects. Test generated help queries and the live command interface.
+- Print returned errors exactly once in the executable's `main`. Parse failures print usage before the error; runtime errors omit usage. Retain independent operation and signal-thread close failures.
+- Route human display paths and messages through `cli-command-kit`. Preserve native `OsString` and `PathBuf` filesystem arguments. Status is TSV in both output modes.
+- The developer fixture helper emits an exact native absolute configuration pathname followed by newline for machine consumption; keep that machine pathname unfolded. Its optional directory defaults to `dev-workspace`; its help, raw version and embedded skill remain offline.
+- Prompt only for human mode when stdin and stderr are terminals. Read failures and signals arriving during a prompt must decline authorization. Register each prompt's signal input separately: a previous interrupt may already have requested session cleanup and must still allow its question to be shown.
+- Keep signal registrations, delivery threads and child processes owned and joined. A busy cleanup failure must retain library recovery records and leave holder processes running unless the user confirms termination.
+- Native tests must use disposable projects, child processes and PTYs. Preserve edited `dev-workspace` fixtures; never reset or clean a user's reusable demonstration repository in the test recipe.
 
-## Boundaries
-- Always: use meaningful red/green tests for executable behavior changes. Check sensitivity with implementation disabled and tests enabled in an owned isolated or disposable worktree, verify the expected failure, restore the final implementation, and rerun relevant checks. Preserve other actors' changes. For non-executable changes, run applicable validators rather than manufacturing static-value tests.
-- Always: apply the 5 GB storage limit to artifacts produced by your own work. Reuse shared build caches; their pre-existing contents do not count against that limit or block builds and tests.
-- Always: inspect relevant existing dependencies and native capabilities before adding dependencies or custom functionality. Keep library investigation and integration bounded to the authorized capability, and use supported interfaces.
-- Always: ground completion claims in checks executed for the relevant revision. Summarize verified results and limitations; reference existing logs or native CI results without creating evidence bundles or attaching raw transcripts.
-- Always: suspend only work that depends on unavailable context or access, preserving edits and verification state. Record the blocker, evidence, attempted recovery, and exact input needed; continue independent authorized work and recheck suspended work at task-selection boundaries. Pending checks are unfinished work, not blockers merely because they take time.
-- Always: reproduce pre-existing check failures on the untouched base before repairing a prerequisite. Limit repairs to the smallest same-repository change needed for required checks, record each as a separate ticket and change set, and apply the same verification, review, and integration gates. Preserve unrelated and unowned changes.
-- Never: add compatibility layers without explicit authorization. Update interfaces and affected callers together; explicitly authorized temporary compatibility includes removal and verification.
-- Always: preserve all existing functionality when optimizing performance.
-- Always: automatically record all new instructions in the most appropriate `AGENTS.md` file immediately upon receipt (check with user if existing instructions conflict)
-- Always (code-based projects only): any time code is changed such that results from running that code are changed, a test file must be changed as well; 90% code coverage is required (scripts/ folder is excluded from this rule)
-- Always: keep `cmd/workspace-overlay/SKILL.md` synchronized in the same change as any CLI command, flag, default, environment, output, or side-effect change
-- Ask first: modifying FUSE options, external dependency changes, or adding root flags
-- Never: publish releases, tags, packages, or production deployments automatically without explicit user authorization
-- Never: unmount non-overlay filesystems (`fuse.workspace-overlay` only)
-- Never: commit compiled binaries in `bin/`
+## Verification and boundaries
+
+- Runtime changes require corresponding test-file changes, failing-before/passing-after evidence, a genuine behavior-disable/restoration proof and at least 90% line coverage; scripts are excluded.
+- Use the parent build slots and storage policy. Keep evidence in `.tmp/`, binaries in ignored `bin/`, and active incremental artifacts intact.
+- Do not force or lazily detach mounts, terminate unrelated processes, modify excluded dotfiles, or claim macOS runtime support.
+- Never: publish releases, tags, packages, or production deployments automatically without explicit user authorization.
+- Persist standing project rules here; keep task history, progress and test results outside agent instructions.

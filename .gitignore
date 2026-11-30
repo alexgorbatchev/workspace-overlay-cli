@@ -1,9 +1,9 @@
+/target/
 /bin/
-/workspace-overlay
-/dist/
 /.tmp/
 /dev-workspace/
-.workspaces
-*.out
-*.test
-*.prof
+/.cache/
+/.codegraph/
+/.pi-subagents/
+*.sqlite-wal
+*.sqlite-shm

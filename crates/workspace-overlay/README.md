@@ -19,7 +19,9 @@
 - Calls are synchronous. A serving session owns its watcher and FUSE threads and blocks until cancellation, external unmount, or failure. Importing the package creates no mounts or processes.
 - Project bytes come first, followed by matching overlays in configuration order. Existing overlay source entries cannot be deleted through a mount. Entries created through a mount remain removable for that mount session.
 - Marked text preserves every section, including text outside section delimiters. Unmarked writes must preserve earlier contributions. A failed write may leave partial bytes; failed restoration is returned alongside the original native failure.
-- Metadata timeouts apply only to caller-invariant entries and attributes. Native backing watches invalidate cached rows; watcher failures disable timeouts and remain observable through `View::take_cache_warning`.
+- Metadata timeouts and reuse of file data apply only to caller-invariant entries, attributes and project bytes. Native backing watches invalidate them and are recycled when their limit is reached; lost events pause caching until the watches are rebuilt, and watcher failures disable it and remain observable through `View::take_cache_warning`.
+- Four threads answer kernel requests of each mount. Whole-file locks are applied to backing descriptions and can be interrupted while waiting; record locks stay with the kernel.
+- Globs follow doublestar semantics: `glob::Pattern` is the one engine for overlays, project selectors and marker rules.
 - Opening a binary collision emits a warning through the Rust `log` interface for each open. The application configures the logger; metadata queries do not emit collision warnings.
 - Ordinary unmount failures preserve registry records and exclusion blocks. A `Mounted` handle supports retry. A stopped owning session returns its cleanup failure; use `management::unmount` after releasing the reported holders to recover the retained state.
 - Directory synchronization opens a readable descriptor through the retained backing capability. Synchronization and explicit close errors remain observable to the caller.
@@ -30,11 +32,10 @@
 
 - Linux with accessible `/dev/fuse` and a working [FUSE](https://github.com/libfuse/libfuse) installation.
 - [Git](https://git-scm.com/), `findmnt`, `fusermount3`, and the psmisc `fuser` command on `PATH` for session and recovery operations.
-- Rust 1.98 or later for local package consumers.
 
 # Installation
 
-This unpublished implementation crate belongs to the `workspace-overlay-cli` repository. From a consumer beside that repository:
+This implementation crate belongs to the `workspace-overlay-cli` repository. From a consumer beside that repository:
 
 ```sh
 cargo add workspace-overlay --path ../workspace-overlay-cli/crates/workspace-overlay
@@ -80,6 +81,7 @@ This example cancels after the first successful mount so it demonstrates ownersh
 | `management::status`, `management::unmount` | Inspect known targets and stop or recover sessions |
 | `registry::Store` | Select isolated durable ownership and recovery storage |
 | `holders` | Inspect native mount holders and explicitly stop confirmed processes |
+| `glob::Pattern` | Match project-relative paths with the configuration's glob semantics |
 | `gitexclude::Exclude` | Own, update, and restore one exact advisory-locked Git exclusion block |
 | `Cancellation` | Cancel owned operations and wake their supervised work |
 

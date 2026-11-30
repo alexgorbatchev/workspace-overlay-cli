@@ -1,6 +1,6 @@
 ---
 created_on: 2026-10-14 21:55
-last_modified: 2026-10-14 22:40
+last_modified: 2026-11-30 15:20
 status: current
 ---
 
@@ -10,19 +10,25 @@ Linux CLI consumer of the internal `crates/workspace-overlay` package in this re
 
 ## Commands
 
-- Build local unpublished release binaries: `just build`; outputs `bin/workspace-overlay` and developer helper `bin/workspace-overlay-fixture`.
-- Run: `just run overlay status`; compact mode: `just run-ai overlay status`.
-- Reusable demonstration workspace: `just dev`, `just status`, `just stop`; `just dev --project alpha` narrows the foreground session.
+- Prepare dependencies: `just setup`.
+- Build release binaries: `just build`; outputs `bin/workspace-overlay` and developer helper `bin/workspace-overlay-fixture`.
+- Dev bootstrap: `just dev-bootstrap` (builds a binary stamped `999.0.0-dev--<release>+<sha>` through `WORKSPACE_OVERLAY_VERSION` and registers it with `dotfiles tool dev use`; optional argument selects the dotfiles project). Use `dotfiles tool dev off workspace-overlay` in that project to resume managed releases. Test the script with `just test-bootstrap`.
+- Run: `just cli overlay status`; compact mode: `just run-ai overlay status`.
+- Reusable demonstration workspace: `just run`, `just status`, `just stop`; `just run --project alpha` narrows the foreground session.
 - Native disposable end-to-end tests: `just test-local`.
 - All target and documentation tests: `just test`.
-- Formatting: `cargo fmt --package workspace-overlay-cli`.
+- Formatting: `just fmt`.
 - Strict formatting, Clippy, tests and line coverage: `just check`.
+- CI (`.github/workflows/ci.yml`) runs `just check` for pull requests and pushes to `main`.
+- Release: set the version in `Cargo.toml`, update the README download URLs, and push an annotated `vX.Y.Z` tag with release notes. `.github/workflows/release.yml` repeats the CI checks and publishes static Linux amd64 and arm64 archives named `workspace-overlay_<version>_linux_<arch>.tar.gz` with `checksums.txt`.
 
 ## Setup
 
-- Use Rust 1.98+, Cargo, just and cargo-llvm-cov with LLVM tools. Runtime tests require Linux, accessible `/dev/fuse`, Git, findmnt, fusermount3 and psmisc fuser.
+- Use Rust, Cargo, just and cargo-llvm-cov with LLVM tools. Runtime tests require Linux, accessible `/dev/fuse`, Git, findmnt, flock, fusermount3 and psmisc fuser.
 - The workspace contains the CLI and `crates/workspace-overlay`; shared dependencies outside this repository remain native path dependencies. Scope formatters to the affected package.
-- Rust artifacts are unpublished. Keep development builds local; never replace canonical Go release or dotfiles shim payloads through development recipes.
+- The last Go revision is on the `go-legacy` branch. Existing configurations, state records and Git exclusion blocks written by it must keep working.
+- Keep development builds local; never replace release or dotfiles shim payloads through development recipes.
+- Windows and macOS are not targets: the runtime is Linux FUSE.
 
 ## CLI boundaries
 
@@ -39,5 +45,6 @@ Linux CLI consumer of the internal `crates/workspace-overlay` package in this re
 
 - Runtime changes require corresponding test-file changes, failing-before/passing-after evidence, a genuine behavior-disable/restoration proof and at least 90% line coverage; scripts are excluded.
 - Use the parent build slots and storage policy. Keep evidence in `.tmp/`, binaries in ignored `bin/`, and active incremental artifacts intact.
-- Do not force or lazily detach mounts, terminate unrelated processes, modify excluded dotfiles, publish releases/tags/packages/deployments automatically, or claim macOS runtime support. Publication requires explicit authorization.
+- Do not force or lazily detach mounts, terminate unrelated processes, modify excluded dotfiles, or claim macOS runtime support.
+- Never: publish releases, tags, packages, or production deployments automatically without explicit user authorization.
 - Persist standing project rules here; keep task history, progress and test results outside agent instructions.

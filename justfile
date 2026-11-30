@@ -49,6 +49,7 @@ test-bootstrap:
 
 [private]
 _test:
+    mkdir -p .tmp
     cargo test --package workspace-overlay-cli --all-targets --locked
     cargo test --package workspace-overlay-cli --doc --locked
 
@@ -61,6 +62,7 @@ _lint:
     cargo clippy --package workspace-overlay-cli --all-targets --locked -- -D warnings
 
 coverage:
+    mkdir -p .tmp
     cargo llvm-cov --package workspace-overlay-cli --exclude-from-report workspace-overlay --all-targets --locked --fail-under-lines 90
 
 check: _fmt-check _lint _test coverage

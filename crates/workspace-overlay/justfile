@@ -7,6 +7,7 @@ build:
     cargo build --package workspace-overlay --all-targets --locked
 
 test:
+    mkdir -p .tmp
     cargo test --package workspace-overlay --all-targets --locked
     cargo test --package workspace-overlay --doc --locked
 
@@ -17,6 +18,7 @@ lint:
     cargo clippy --package workspace-overlay --all-targets --locked -- -D warnings
 
 coverage:
+    mkdir -p .tmp
     cargo llvm-cov --package workspace-overlay --exclude-from-report workspace-overlay-cli --all-targets --locked --fail-under-lines 90
 
 check: fmt-check lint test coverage

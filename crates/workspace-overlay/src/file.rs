@@ -1,4 +1,3 @@
-pub(crate) use crate::operations::Lock;
 use crate::{
     markers::{MAX_MERGED_SIZE, Rule, Section},
     view::{View, errno, is_git_caller, relative},
@@ -77,6 +76,9 @@ pub(crate) fn attributes(info: &Metadata, ino: u64) -> FileAttr {
         flags: 0,
     }
 }
+/// The kernel's mark of an open for execution, which is no open(2) flag.
+const FMODE_EXEC: i32 = 0x20;
+
 pub(crate) fn open_native(
     view: &View,
     layer: usize,
@@ -98,7 +100,8 @@ pub(crate) fn open_native(
                     | libc::O_CREAT
                     | libc::O_EXCL
                     | libc::O_TRUNC
-                    | libc::O_APPEND),
+                    | libc::O_APPEND
+                    | FMODE_EXEC),
         );
     Ok(view.layers[layer]
         .root
@@ -134,10 +137,17 @@ pub(crate) struct OpenFile {
     file: RwLock<Option<File>>,
     kind: Kind,
     ino: u64,
+    /// The layer that alone serves this file's bytes.
+    layer: Option<usize>,
     readable: bool,
     writable: bool,
     append: bool,
     closed: AtomicBool,
+}
+/// Published attributes, with whether the project contributes to the path.
+pub(crate) struct Found {
+    pub(crate) attr: FileAttr,
+    pub(crate) project: bool,
 }
 impl View {
     pub(crate) fn open_file(
@@ -174,8 +184,12 @@ impl View {
         if !git && rule.is_some() {
             parts = self.document(&path, parts);
         }
-        let (kind, file) = if git || parts.len() == 1 {
-            let index = if git { 0 } else { parts[0].layer };
+        let layer = match (git, parts.as_slice()) {
+            (true, _) => Some(0),
+            (false, [part]) => Some(part.layer),
+            _ => None,
+        };
+        let (kind, file) = if let Some(index) = layer {
             (
                 Kind::Native,
                 Some(open_native(self, index, &path, flags, 0)?),
@@ -279,6 +293,7 @@ impl View {
             file: RwLock::new(file),
             kind,
             ino,
+            layer,
             readable: flags & libc::O_ACCMODE != libc::O_WRONLY,
             writable: flags & libc::O_ACCMODE != libc::O_RDONLY,
             append: flags & libc::O_APPEND != 0,
@@ -293,8 +308,21 @@ impl View {
         Ok(handle)
     }
     pub(crate) fn metadata(&self, path: &Path, pid: u32) -> io::Result<FileAttr> {
+        self.find(path, pid).map(|found| found.attr)
+    }
+    pub(crate) fn find(&self, path: &Path, pid: u32) -> io::Result<Found> {
         let path = relative(path)?;
-        let mut parts = self.resolve(&path)?;
+        let parts = self.resolve(&path)?;
+        let project = parts[0].layer == 0;
+        self.merged_metadata(&path, parts, pid)
+            .map(|attr| Found { attr, project })
+    }
+    fn merged_metadata(
+        &self,
+        path: &Path,
+        mut parts: Vec<crate::view::Contribution>,
+        pid: u32,
+    ) -> io::Result<FileAttr> {
         if (parts.len() != 1 || parts[0].layer != 0) && is_git_caller(pid) {
             return if parts[0].layer == 0 {
                 Ok(attributes(
@@ -305,7 +333,7 @@ impl View {
                 Err(errno(libc::ENOENT))
             };
         }
-        let writers = self.writers.lock().get(&path).cloned().unwrap_or_default();
+        let writers = self.writers.lock().get(path).cloned().unwrap_or_default();
         for writer in writers {
             if let Some(writer) = writer.upgrade()
                 && let Some(attr) = writer.pending_attributes()?
@@ -318,13 +346,13 @@ impl View {
         if !last.metadata().is_file() {
             return Ok(attr);
         }
-        if let Ok(Some(notice)) = self.notice(&path, &parts) {
+        if let Ok(Some(notice)) = self.notice(path, &parts) {
             attr.size = notice.len() as u64;
             return Ok(attr);
         }
-        let rule = self.markers.find(&path);
+        let rule = self.markers.find(path);
         if rule.is_some() {
-            parts = self.document(&path, parts);
+            parts = self.document(path, parts);
         }
         if parts.len() > 1 {
             attr.nlink = parts.len() as u32;
@@ -342,7 +370,7 @@ impl View {
                             if self.sniffs.read(
                                 &self.layers[part.layer].root,
                                 part.layer,
-                                &path,
+                                path,
                                 part.metadata(),
                                 &mut tail,
                                 length - 1,
@@ -354,7 +382,7 @@ impl View {
                         } else {
                             None
                         };
-                        sizes.push((self.section(&path, part), length, last));
+                        sizes.push((self.section(path, part), length, last));
                     }
                     rule.size(&sizes)
                 })();
@@ -400,7 +428,7 @@ impl View {
                         let written = file.write_all(data);
                         finish_io(written, close_native(file))?;
                         self.records.lock().vacated.remove(path);
-                        self.changed(0)?;
+                        self.changed(0, &[path])?;
                     }
                     continue;
                 }
@@ -423,6 +451,7 @@ impl OpenFile {
         path: PathBuf,
         file: File,
         ino: u64,
+        layer: usize,
         flags: i32,
     ) -> Self {
         Self {
@@ -431,6 +460,7 @@ impl OpenFile {
             file: RwLock::new(Some(file)),
             kind: Kind::Native,
             ino,
+            layer: Some(layer),
             readable: flags & libc::O_ACCMODE != libc::O_WRONLY,
             writable: flags & libc::O_ACCMODE != libc::O_RDONLY,
             append: false,
@@ -443,6 +473,27 @@ impl OpenFile {
         } else {
             Ok(())
         }
+    }
+    pub(crate) fn ino(&self) -> u64 {
+        self.ino
+    }
+    /// The state of a file whose bytes the project alone serves, for reuse of
+    /// its pages. Checking the opened descriptor catches replacement since it
+    /// was resolved, and its change time catches edits that restore the rest.
+    pub(crate) fn project_version(&self, view: &View) -> Option<crate::nodes::Version> {
+        if self.layer != Some(0) || self.writable {
+            return None;
+        }
+        self.native(|file| {
+            let info = file.metadata()?;
+            let opened = crate::view::Contribution {
+                layer: 0,
+                info: Some(Metadata::from_just_metadata(file.metadata()?)),
+            };
+            Ok((view.stable(&opened) == self.ino).then(|| (&info).into()))
+        })
+        .ok()
+        .flatten()
     }
     pub(crate) fn direct_io(&self) -> bool {
         !matches!(self.kind, Kind::Native)
@@ -581,7 +632,10 @@ impl OpenFile {
         }
         Ok(None)
     }
-    fn commit_locked(&self, stage: &mut Staged) -> io::Result<()> {
+    /// Save staged content. An emptied marked document is saved when its file
+    /// is released: a shell closes a descriptor it duplicated, which flushes,
+    /// between truncating a file and writing it.
+    fn commit_locked(&self, stage: &mut Staged, released: bool) -> io::Result<()> {
         if let Some(code) = stage.failed {
             return Err(errno(code));
         }
@@ -590,8 +644,10 @@ impl OpenFile {
         }
         if let Some(rule) = &stage.rule {
             if stage.data.is_empty() {
-                // The documented zero truncation clears only the final source;
-                // the Go implementation silently discarded this pending write.
+                if !released {
+                    return Ok(());
+                }
+                // Zero truncation clears only the final source.
                 self.native(|file| file.set_len(0))?;
                 stage
                     .sections
@@ -630,10 +686,13 @@ impl OpenFile {
         Ok(())
     }
     pub(crate) fn flush(&self) -> io::Result<()> {
+        self.save(false)
+    }
+    fn save(&self, released: bool) -> io::Result<()> {
         self.check_open()?;
-        let _mutation = self.view.mutation.lock();
         if let Kind::Merged(stage) = &self.kind {
-            self.commit_locked(&mut stage.lock())?;
+            let _mutation = self.view.mutation.lock();
+            self.commit_locked(&mut stage.lock(), released)?;
         }
         if matches!(self.kind, Kind::Native) {
             self.native(|file| {
@@ -662,7 +721,7 @@ impl OpenFile {
         })
     }
     pub(crate) fn release(&self) -> io::Result<()> {
-        let commit = self.flush();
+        let commit = self.save(true);
         self.closed.store(true, Ordering::Release);
         let close = self.file.write().take().map_or(Ok(()), close_native);
         finish_io(commit, close)

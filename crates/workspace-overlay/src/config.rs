@@ -1,6 +1,5 @@
 //! Strict TOML configuration, ancestor discovery, and ordered overlay selection.
-use crate::{Error, Result};
-use globset::{GlobBuilder, GlobMatcher};
+use crate::{Error, Result, display, glob::Pattern};
 use path_clean::PathClean;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -80,16 +79,6 @@ pub fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.clean())
 }
 
-/// Compile shell-style globs with separators requiring literal `/` and `**` recursive.
-pub fn pattern(text: &str) -> Result<GlobMatcher> {
-    Ok(GlobBuilder::new(text)
-        .literal_separator(true)
-        .backslash_escape(true)
-        .empty_alternates(true)
-        .build()?
-        .compile_matcher())
-}
-
 /// Locate the config while retaining the filename when it is itself a symlink.
 pub fn config_path_from(name: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     let file = if let Some(name) = name.filter(|p| !p.as_os_str().is_empty()) {
@@ -154,12 +143,18 @@ impl Configuration {
 
     pub fn discover(path: Option<&Path>) -> Result<Self> {
         let file = config_path(path)?;
-        let mut config: Self = toml::from_str(&fs::read_to_string(&file)?)?;
+        let text = fs::read_to_string(&file).map_err(|error| {
+            Error::from(error).context(format!("read config {}", display(&file)))
+        })?;
+        let mut config: Self = toml::from_str(&text)
+            .map_err(|error| Error::from(error).context(format!("decode {}", display(&file))))?;
         config.root = file
             .parent()
             .expect("located file has parent")
             .to_path_buf();
-        config.validate()?;
+        config
+            .validate()
+            .map_err(|error| error.context(format!("config {}", display(&file))))?;
         Ok(config)
     }
 
@@ -184,7 +179,8 @@ impl Configuration {
             if marker.start.is_empty() || marker.end.is_empty() {
                 return Err(invalid(format!("marker {i} requires start and end")));
             }
-            pattern(&marker.glob)?;
+            Pattern::new(&marker.glob)
+                .map_err(|_| invalid(format!("marker {i}: invalid glob {:?}", marker.glob)))?;
         }
         for (name, project) in &mut self.projects {
             if name.is_empty() || [".", ".."].contains(&name.as_str()) || name.contains(['/', '\\'])
@@ -220,28 +216,39 @@ impl Configuration {
                 )));
             }
             for selector in &overlay.projects {
-                pattern(selector)?;
+                Pattern::new(selector).map_err(|_| {
+                    invalid(format!(
+                        "overlay {}: invalid project selector {selector:?}",
+                        overlay.name
+                    ))
+                })?;
             }
             if overlay.glob.is_empty() {
                 overlay.glob = "**/*".into();
             }
             if overlay.glob.starts_with('/')
                 || overlay.glob.contains('\\')
-                || overlay.glob.split('/').any(|s| s == "." || s == "..")
+                || Pattern::new(&overlay.glob).is_err()
             {
                 return Err(invalid(format!(
-                    "overlay {}: glob must be relative without . or .. components",
+                    "overlay {}: invalid relative glob {:?}",
+                    overlay.name, overlay.glob
+                )));
+            }
+            if overlay.glob.split('/').any(|s| s == "." || s == "..") {
+                return Err(invalid(format!(
+                    "overlay {}: glob must not contain . or .. components",
                     overlay.name
                 )));
             }
-            pattern(&overlay.glob)?;
             if overlay.collision.is_empty() {
                 overlay.collision.clone_from(&self.defaults.collision);
             }
             if overlay.write.is_empty() {
                 overlay.write.clone_from(&self.defaults.write);
             }
-            policies(&overlay.collision, &overlay.write)?;
+            policies(&overlay.collision, &overlay.write)
+                .map_err(|error| error.context(format!("overlay {}", overlay.name)))?;
         }
         Ok(())
     }
@@ -260,7 +267,7 @@ impl Configuration {
                 let mut sources = Vec::new();
                 for overlay in &self.overlays {
                     for selector in &overlay.projects {
-                        if pattern(selector)?.is_match(name) {
+                        if Pattern::new(selector)?.is_match(Path::new(name)) {
                             sources.push(Source {
                                 name: overlay.name.clone(),
                                 path: overlay.source.clone(),

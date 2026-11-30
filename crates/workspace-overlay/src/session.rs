@@ -2,7 +2,7 @@
 use crate::{
     Cancellation, Error, Mounted, Result,
     config::Selection,
-    git,
+    display, git,
     gitexclude::Exclude,
     management,
     mounts::{self, Confirm},
@@ -42,9 +42,14 @@ pub enum Event {
         target: PathBuf,
         sources: Vec<PathBuf>,
     },
-    Unmounted {
+    /// Git no longer registers this worktree.
+    Unregistered {
         target: PathBuf,
     },
+    /// A worktree listing failed in passing and is taken again.
+    Retrying(Error),
+    /// Filesystem notifications were lost, so the state is compared anew.
+    Reconciling(Error),
     Skipped {
         target: PathBuf,
         reason: String,
@@ -70,19 +75,41 @@ struct Project {
     changed: Option<Instant>,
     fallback: Instant,
     failures: u32,
+    closed: bool,
 }
+/// How often a session looks for events and finished mounts.
+const POLL: Duration = Duration::from_millis(25);
 
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 fn unsupported(target: &Path, accepted: &[PathBuf], sources: &[PathBuf]) -> Option<String> {
     if let Some(existing) = accepted.iter().find(|existing| overlap(existing, target)) {
-        return Some(format!("overlaps mount target {}", existing.display()));
+        return Some(format!("overlaps mount target {}", display(existing)));
     }
     sources
         .iter()
         .find(|source| source.starts_with(target))
-        .map(|source| format!("contains overlay source {}", source.display()))
+        .map(|source| format!("contains overlay source {}", display(source)))
+}
+
+fn open_layer(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path)
+        .map_err(|error| Error::from(error).context(format!("open layer {}", display(path))))
+}
+fn refuse_mounted(target: &Path, cancel: &Cancellation) -> Result<()> {
+    match mounts::mounted_type(target, cancel)? {
+        None => Ok(()),
+        Some(kind) if kind == OsStr::new(mounts::FILESYSTEM_TYPE) => Err(Error::Invalid(format!(
+            "{} already has an overlay mount; use --replace to restart it",
+            display(target)
+        ))),
+        Some(kind) => Err(Error::Invalid(format!(
+            "{} is mounted as {}; refusing to replace a filesystem that is not an overlay",
+            display(target),
+            kind.to_string_lossy()
+        ))),
+    }
 }
 
 fn preflight(
@@ -108,24 +135,26 @@ fn preflight(
     let mut sources = Vec::new();
     for selection in selections {
         for source in &selection.sources {
-            sources.push(fs::canonicalize(&source.path)?);
+            sources.push(open_layer(&source.path)?);
         }
     }
-    let mut accepted = Vec::new();
+    let mut accepted: Vec<PathBuf> = Vec::new();
     let mut lists = Vec::new();
     for selection in selections {
-        if let Some(kind) = mounts::mounted_type(&selection.target, cancel)? {
+        refuse_mounted(&selection.target, cancel)?;
+        let target = open_layer(&selection.target)?;
+        if let Some(existing) = accepted.iter().find(|existing| overlap(existing, &target)) {
             return Err(Error::Invalid(format!(
-                "{} is already mounted as {}; use --replace for an overlay",
-                selection.target.display(),
-                kind.to_string_lossy()
+                "mount targets overlap: {} and {}",
+                display(existing),
+                display(&target)
             )));
         }
-        let target = fs::canonicalize(&selection.target)?;
-        if let Some(reason) = unsupported(&target, &accepted, &sources) {
+        if let Some(source) = sources.iter().find(|source| source.starts_with(&target)) {
             return Err(Error::Invalid(format!(
-                "mount target {} {reason}",
-                target.display()
+                "overlay source {} lies inside mount target {}",
+                display(source),
+                display(&target)
             )));
         }
         accepted.push(target);
@@ -143,14 +172,13 @@ fn preflight(
             if options.replace {
                 mounts::unmount(target, confirm, cancel)?;
             }
+            refuse_mounted(target, cancel)?;
             let reason = if mounts::holding_type(target, cancel)?.as_deref()
                 == Some(OsStr::new(mounts::FILESYSTEM_TYPE))
             {
-                Some("overlaps an active overlay mount".into())
-            } else if let Some(kind) = mounts::mounted_type(target, cancel)? {
-                Some(format!("already mounted as {}", kind.to_string_lossy()))
+                Some("overlaps an active mount".into())
             } else {
-                let resolved = fs::canonicalize(target)?;
+                let resolved = open_layer(target)?;
                 let reason = unsupported(&resolved, &accepted, &sources);
                 if reason.is_none() {
                     accepted.push(resolved);
@@ -202,6 +230,7 @@ impl Project {
             changed: None,
             fallback: Instant::now() + Duration::from_secs(30),
             failures: 0,
+            closed: false,
         };
         let prepared = (|| {
             project.template = Exclude::open(&project.selection.target, &project.cancel)?;
@@ -236,10 +265,12 @@ impl Project {
                 project.owner.lock().stop_file(),
                 project.cancel.clone(),
             );
-            project.notify.sync()
+            project.notify.sync()?;
+            project.notify.check_stop();
+            Ok(())
         })();
         if let Err(error) = prepared {
-            let cleanup = project.cleanup(None, &mut |_| Ok(()));
+            let cleanup = project.cleanup(None);
             return crate::failures(std::iter::once(error).chain(cleanup.err()).collect())
                 .map(|_| project);
         }
@@ -299,7 +330,12 @@ impl Project {
             .active
             .get_mut(target)
             .ok_or_else(|| Error::Invalid("prepared mount missing".into()))?;
-        running.mounted = Some(running.view.mount()?);
+        running.mounted = Some(
+            running
+                .view
+                .mount()
+                .map_err(|error| Error::from(error).context("mount overlay"))?,
+        );
         emit(Event::Mounted {
             target: target.into(),
             sources: self
@@ -310,41 +346,35 @@ impl Project {
                 .collect(),
         })
     }
-    fn finish(
-        &mut self,
-        target: &Path,
-        confirm: Option<&Confirm<'_>>,
-        emit: &mut Emit<'_>,
-    ) -> Result<()> {
+    fn finish(&mut self, target: &Path, confirm: Option<&Confirm<'_>>) -> Result<()> {
         let Some(mut running) = self.active.remove(target) else {
             return Ok(());
         };
-        let mounted = running.mounted.is_some();
         if let Some(server) = running.mounted.as_mut() {
             if server.is_finished() {
                 server.wait()?;
             } else {
                 mounts::release(target, confirm, &Cancellation::default(), || {
-                    Ok(server.unmount()?)
+                    server
+                        .unmount()
+                        .map_err(|error| Error::from(error).context("unmount overlay"))
                 })?;
             }
         }
         // A failed unmount returns above: recovery state and Git blocks survive.
         running.view.close_exclude()?;
-        self.owner.lock().forget(target)?;
-        if mounted {
-            emit(Event::Unmounted {
-                target: target.into(),
-            })?;
-        }
-        Ok(())
+        self.owner.lock().forget(target)
     }
-    fn cleanup(&mut self, confirm: Option<&Confirm<'_>>, emit: &mut Emit<'_>) -> Result<()> {
+    /// Release everything once; a later call has nothing left to report.
+    fn cleanup(&mut self, confirm: Option<&Confirm<'_>>) -> Result<()> {
+        if std::mem::replace(&mut self.closed, true) {
+            return Ok(());
+        }
         self.cancel.cancel();
         let targets: Vec<_> = self.active.keys().cloned().collect();
         let mut errors = Vec::new();
         for target in targets {
-            if let Err(error) = self.finish(&target, confirm, emit) {
+            if let Err(error) = self.finish(&target, confirm) {
                 errors.push(error);
             }
         }
@@ -390,7 +420,8 @@ impl Project {
             .cloned()
             .collect();
         for target in removed {
-            self.finish(&target, confirm, emit)?;
+            self.finish(&target, confirm)?;
+            emit(Event::Unregistered { target })?;
         }
         for running in self.active.values() {
             running.view.refresh_paths()?;
@@ -410,7 +441,7 @@ impl Project {
                 continue;
             };
             let reason = if kind == OsStr::new(mounts::FILESYSTEM_TYPE) {
-                Some("overlaps an active overlay mount".into())
+                Some(format!("{} overlaps an active mount", display(&target)))
             } else {
                 let resolved = match fs::canonicalize(&target) {
                     Ok(path) => path,
@@ -450,7 +481,7 @@ impl Project {
         emit: &mut Emit<'_>,
     ) -> Result<bool> {
         if self.cancel.is_cancelled() {
-            self.cleanup(confirm, emit)?;
+            self.cleanup(confirm)?;
             return Ok(false);
         }
         for running in self.active.values() {
@@ -465,9 +496,9 @@ impl Project {
             .map(|(target, running)| (target.clone(), running.registration.clone()))
             .collect();
         for (target, registration) in finished {
-            self.finish(&target, confirm, emit)?;
+            self.finish(&target, confirm)?;
             if target == self.selection.target {
-                self.cleanup(confirm, emit)?;
+                self.cleanup(confirm)?;
                 return Ok(false);
             }
             self.suppressed.insert(target, registration);
@@ -488,21 +519,26 @@ impl Project {
                     }
                 }
                 Err(error) => {
-                    emit(Event::Warning(error.into()))?;
+                    emit(Event::Reconciling(error.into()))?;
                     self.changed = Some(Instant::now());
                 }
             }
         }
         let now = Instant::now();
         if now >= self.fallback || self.changed.is_some_and(|deadline| now >= deadline) {
+            if now >= self.fallback {
+                self.notify.check_stop();
+            }
             self.changed = None;
             self.fallback = now + Duration::from_secs(30);
             match self.reconcile(cancel, confirm, emit) {
-                Err(error @ Error::Command { .. }) if self.failures < 3 => {
+                Err(error @ Error::Listing(_)) if self.failures < 3 => {
                     self.changed = Some(now + Duration::from_millis(100 << self.failures));
                     self.failures += 1;
-                    emit(Event::Warning(error))?;
+                    emit(Event::Retrying(error))?;
                 }
+                // A requested stop interrupts the check that was running.
+                Err(Error::Cancelled) if self.cancel.is_cancelled() => {}
                 result => {
                     self.failures = 0;
                     result?;
@@ -546,14 +582,14 @@ pub fn serve(
             }
             let mut live = false;
             for project in &mut projects {
-                if !project.active.is_empty() {
+                if !project.closed {
                     live |= project.tick(cancel, confirm, emit)?;
                 }
             }
             if !live {
                 return Ok(());
             }
-            cancel.wait(Duration::from_millis(10));
+            cancel.wait(POLL);
         }
     })();
     let mut errors = Vec::new();
@@ -563,7 +599,7 @@ pub fn serve(
         errors.push(error);
     }
     for project in &mut projects {
-        if let Err(error) = project.cleanup(confirm, &mut |_| Ok(())) {
+        if let Err(error) = project.cleanup(confirm) {
             errors.push(error);
         }
     }

@@ -6,6 +6,8 @@ use workspace_overlay_cli::{Result, finish, prompt, report, run, signals::Signal
 fn execute() -> Result<()> {
     env_logger::Builder::new()
         .filter_level(log::LevelFilter::Warn)
+        // Its failures are returned to the session, which reports them.
+        .filter_module("fuser", log::LevelFilter::Error)
         .format(|output, record| {
             writeln!(
                 output,

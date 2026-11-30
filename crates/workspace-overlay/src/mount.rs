@@ -2,6 +2,10 @@
 use crate::{filesystem::Filesystem, view::View};
 use std::{io, sync::Arc};
 
+/// Threads answering kernel requests, so that one slow native operation does
+/// not hold up the rest of the mount.
+const DISPATCHERS: usize = 4;
+
 /// An active mount. Call [`Mounted::unmount`] to observe cleanup failures.
 pub struct Mounted {
     server: Option<fuser::BackgroundSession>,
@@ -16,6 +20,7 @@ impl View {
             fuser::MountOption::Subtype("workspace-overlay".into()),
             fuser::MountOption::DefaultPermissions,
         ];
+        config.n_threads = Some(DISPATCHERS);
         let filesystem = Filesystem::new(self.clone())?;
         let cache = filesystem.cache.clone();
         let session = fuser::Session::new(filesystem, &self.layers[0].path, &config)?;

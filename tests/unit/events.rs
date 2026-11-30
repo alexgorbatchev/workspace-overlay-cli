@@ -13,7 +13,7 @@ fn lifecycle_diagnostics_cover_every_event_and_propagate_write_failure() {
     )
     .unwrap();
     emit(
-        Event::Unmounted {
+        Event::Unregistered {
             target: "/srv/alpha".into(),
         },
         &mut output,
@@ -32,9 +32,19 @@ fn lifecycle_diagnostics_cover_every_event_and_propagate_write_failure() {
         &mut output,
     )
     .unwrap();
+    for event in [
+        Event::Retrying(workspace_overlay::Error::Listing(Box::new(
+            workspace_overlay::Error::Invalid("half written".into()),
+        ))),
+        Event::Reconciling(workspace_overlay::Error::Invalid("overflow".into())),
+    ] {
+        emit(event, &mut output).unwrap();
+    }
     let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("\ndiscover worktrees: half written; listing again\n"));
+    assert!(text.contains("\nfilesystem notifications: overflow; reconciling state\n"));
     assert!(text.contains("Mounted /srv/alpha + /srv/source; Ctrl-C to unmount.\n"));
-    assert!(text.contains("Unmounted /srv/alpha\n"));
+    assert!(text.contains("Unmounted unregistered worktree /srv/alpha\n"));
     assert!(text.contains("Skipping worktree /srv/one: overlap\n"));
     assert!(text.contains("WARN: watch failed\n"));
     struct Broken;
@@ -48,7 +58,7 @@ fn lifecycle_diagnostics_cover_every_event_and_propagate_write_failure() {
     }
     assert!(
         emit(
-            Event::Unmounted {
+            Event::Unregistered {
                 target: "/srv/alpha".into()
             },
             &mut Broken

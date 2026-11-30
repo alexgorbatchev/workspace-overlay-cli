@@ -99,8 +99,32 @@ fn marked_two_way_save_and_truncate_only_final_regression() {
         fs::read(temp.path().join("overlay/AGENTS.md")).unwrap(),
         b"changed overlay\n"
     );
+    // A shell flushes between truncating a file and writing it: what it writes
+    // then must not land on content rendered anew.
     handle.truncate(0).unwrap();
     handle.flush().unwrap();
+    handle.fsync(false).unwrap();
+    assert_eq!(
+        fs::read(temp.path().join("overlay/AGENTS.md")).unwrap(),
+        b"changed overlay\n"
+    );
+    let shorter = changed.replace("changed base\n", "");
+    handle.write(0, shorter.as_bytes()).unwrap();
+    handle.flush().unwrap();
+    assert_eq!(
+        fs::read(temp.path().join("project/AGENTS.md")).unwrap(),
+        b""
+    );
+    assert_eq!(
+        fs::read(temp.path().join("overlay/AGENTS.md")).unwrap(),
+        b"changed overlay\n"
+    );
+    handle.truncate(changed.len() as u64).unwrap();
+    handle.write(0, changed.as_bytes()).unwrap();
+    handle.flush().unwrap();
+    // A document left empty clears its final contribution alone.
+    handle.truncate(0).unwrap();
+    handle.release().unwrap();
     assert_eq!(
         fs::read(temp.path().join("project/AGENTS.md")).unwrap(),
         b"changed base\n"
@@ -109,8 +133,9 @@ fn marked_two_way_save_and_truncate_only_final_regression() {
         fs::read(temp.path().join("overlay/AGENTS.md")).unwrap(),
         b""
     );
+    let reopened = view.open_file(path, libc::O_RDONLY, 0).unwrap();
     assert!(
-        handle
+        reopened
             .read(0, 10000)
             .unwrap()
             .starts_with(b"changed base\n<!-- BEGIN")
@@ -292,4 +317,16 @@ fn explicit_close_releases_descriptor_and_retains_independent_native_failures() 
         Some(libc::ENOENT)
     );
     finish_io(Ok(()), Ok(())).unwrap();
+}
+
+#[test]
+fn opening_for_execution_is_an_ordinary_native_open() {
+    let (_temp, view) = setup("tool.sh", b"project", b"overlay");
+    std::fs::remove_file(view.layers[1].path.join("tool.sh")).unwrap();
+    view.refresh_paths().unwrap();
+    // The kernel passes __FMODE_EXEC, which openat2(2) does not know.
+    let file = view
+        .open_file(Path::new("tool.sh"), libc::O_RDONLY | 0x20, 0)
+        .unwrap();
+    assert_eq!(file.read(0, 100).unwrap(), b"project");
 }

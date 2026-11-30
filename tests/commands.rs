@@ -295,3 +295,55 @@ fn skill_install_help_and_existing_completion_work() {
             .contains("complete ")
     );
 }
+
+#[test]
+fn switches_accept_every_boolean_spelling_and_errors_stay_on_one_line() {
+    let binary = env!("CARGO_BIN_EXE_workspace-overlay");
+    let temp = tempfile::tempdir_in(".tmp").unwrap();
+    fs::create_dir(temp.path().join("alpha")).unwrap();
+    fs::write(
+        temp.path().join("workspace-overlay.toml"),
+        "version = 1\n[projects.alpha]\npath = 'alpha'\n",
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        std::process::Command::new(binary)
+            .current_dir(temp.path())
+            .env("AGENT", "0")
+            .env("XDG_STATE_HOME", fs::canonicalize(temp.path()).unwrap())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for value in [
+        "1", "t", "T", "true", "TRUE", "True", "0", "f", "F", "false", "FALSE", "False",
+    ] {
+        let output = invoke(&["overlay", "status", &format!("--worktrees={value}")]);
+        assert!(output.status.success(), "{value}");
+        assert!(output.stdout.ends_with(b"alpha\tunmounted\n"));
+    }
+    for (args, usage, message) in [
+        (
+            &["overlay", "mount", "--replace=false", "extra"][..],
+            "Usage: workspace-overlay overlay mount",
+            "ERR: unexpected argument 'extra' found\n",
+        ),
+        (
+            &["overlay", "status", "--worktrees=no"],
+            "Usage: workspace-overlay",
+            "ERR: invalid value 'no' for '--worktrees[=<BOOL>]': expected true or false\n",
+        ),
+        (
+            &["nope"],
+            "Usage: workspace-overlay",
+            "ERR: unrecognized subcommand 'nope'\n",
+        ),
+    ] {
+        let output = invoke(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let shown = String::from_utf8(output.stderr).unwrap();
+        assert!(shown.starts_with(usage), "{shown}");
+        assert!(shown.ends_with(message), "{shown}");
+    }
+}

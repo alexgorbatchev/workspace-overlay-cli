@@ -88,3 +88,56 @@ fn rejects_invalid_config_before_filesystem_mounts() {
     assert!(Configuration::load(&path).is_err());
     assert!(Configuration::load(&root.path().join("missing")).is_err());
 }
+
+#[test]
+fn failures_name_the_file_and_what_was_being_done() {
+    let temp = fixture();
+    let path = fs::canonicalize(temp.path()).unwrap().join("config.toml");
+    let failure = || Configuration::load(&path).unwrap_err().to_string();
+    assert!(failure().starts_with("read config "), "{}", failure());
+    fs::write(&path, "typo = 1").unwrap();
+    assert!(failure().starts_with("decode "), "{}", failure());
+    let base = "version=1\n[projects.web]\npath='web'\n[[overlays]]\nname='a'\nsource='s'\n";
+    for (tail, expected) in [
+        (
+            "projects=['[']",
+            "overlay a: invalid project selector \"[\"",
+        ),
+        (
+            "projects=['*']\nglob='/x'",
+            "overlay a: invalid relative glob \"/x\"",
+        ),
+        (
+            "projects=['*']\nglob='a/../x'",
+            "overlay a: glob must not contain . or .. components",
+        ),
+        (
+            "projects=['*']\nwrite='x'",
+            "overlay a: unsupported write policy \"x\"; use most-specific",
+        ),
+    ] {
+        fs::write(&path, format!("{base}{tail}")).unwrap();
+        let error = failure();
+        assert!(error.starts_with("config "), "{error}");
+        assert!(error.ends_with(expected), "{error}");
+    }
+}
+
+#[test]
+fn the_shipped_example_configures_both_projects() {
+    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../workspace-overlay.example.toml");
+    let selections = Configuration::load(&example)
+        .unwrap()
+        .selections(None)
+        .unwrap();
+    let sources = |project: usize| {
+        selections[project]
+            .sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sources(0), ["workspace", "alpha"]);
+    assert_eq!(sources(1), ["workspace", "beta"]);
+}

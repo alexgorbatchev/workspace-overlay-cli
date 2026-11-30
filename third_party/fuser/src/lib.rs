@@ -903,6 +903,12 @@ pub trait Filesystem: Send + Sync + 'static {
         reply.error(Errno::ENOSYS);
     }
 
+    /// The process that issued the request `unique` received a signal. The request
+    /// stays pending until it is answered; a filesystem that can abandon it replies
+    /// to it with `EINTR`. The notice itself has no reply, and it can arrive before
+    /// the request it names has been dispatched, or after it was answered.
+    fn interrupt(&self, _req: &Request, _unique: RequestId) {}
+
     /// Map block index within file to block index within device.
     /// Note: This makes sense only for block device backed filesystems mounted
     /// with the 'blkdev' option

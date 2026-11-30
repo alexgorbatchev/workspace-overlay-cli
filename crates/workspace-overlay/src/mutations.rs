@@ -70,12 +70,13 @@ impl View {
             info: Some(info),
         });
         self.remember(layer, &path)?;
-        self.changed(layer)?;
+        self.changed(layer, &[&path])?;
         Ok(Arc::new(OpenFile::new_native(
             self.clone(),
             path,
             file,
             ino,
+            layer,
             flags,
         )))
     }
@@ -88,7 +89,7 @@ impl View {
         builder.mode(mode & 0o7777);
         self.layers[layer].root.create_dir_with(&path, &builder)?;
         self.remember(layer, &path)?;
-        self.changed(layer)
+        self.changed(layer, &[&path])
     }
     pub(crate) fn symlink(&self, target: &Path, path: &Path) -> io::Result<()> {
         let path = relative(path)?;
@@ -99,7 +100,7 @@ impl View {
         // capability later still enforces the source directory boundary.
         self.layers[layer].root.symlink_contents(target, &path)?;
         self.remember(layer, &path)?;
-        self.changed(layer)
+        self.changed(layer, &[&path])
     }
     pub(crate) fn unlink(&self, path: &Path) -> io::Result<()> {
         let path = relative(path)?;
@@ -114,9 +115,9 @@ impl View {
                 self.records
                     .lock()
                     .vacated
-                    .insert(path, parts[0].metadata().mode() & 0o7777);
+                    .insert(path.clone(), parts[0].metadata().mode() & 0o7777);
             }
-            return self.changed(0);
+            return self.changed(0, &[&path]);
         }
         let last = parts.last().expect("nonempty resolution");
         let key = last.identity();
@@ -125,7 +126,7 @@ impl View {
         }
         self.layers[last.layer].root.remove_file(&path)?;
         self.records.lock().created.remove(&key);
-        self.changed(last.layer)
+        self.changed(last.layer, &[&path])
     }
     pub(crate) fn rmdir(&self, path: &Path) -> io::Result<()> {
         let path = relative(path)?;
@@ -141,7 +142,7 @@ impl View {
         }
         self.layers[first.layer].root.remove_dir(&path)?;
         self.records.lock().created.remove(&key);
-        self.changed(first.layer)
+        self.changed(first.layer, &[&path])
     }
     pub(crate) fn hard_link(&self, source: &Path, destination: &Path) -> io::Result<()> {
         let source = relative(source)?;
@@ -156,7 +157,7 @@ impl View {
         self.require_absent(&destination)?;
         let root = &self.layers[parts[0].layer].root;
         root.hard_link(&source, root, &destination)?;
-        self.changed(parts[0].layer)
+        self.changed(parts[0].layer, &[&source, &destination])
     }
     fn prepare_save(
         &self,
@@ -292,6 +293,6 @@ impl View {
             records.created.insert(moved);
         }
         drop(records);
-        self.changed(last.layer.max(dest_layer))
+        self.changed(last.layer.max(dest_layer), &[&source, &destination])
     }
 }

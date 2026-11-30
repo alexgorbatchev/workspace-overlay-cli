@@ -126,3 +126,76 @@ fn prompting_requires_a_human_at_both_terminals_and_write_failures_propagate() {
         Some(libc::ENOSPC)
     );
 }
+
+#[test]
+fn each_process_takes_at_most_five_lines_and_long_lines_are_cut() {
+    let shown = |command: &str, directory: &str, width: usize| {
+        let mut process = Process::open(std::process::id()).unwrap().unwrap();
+        process.command = command.into();
+        process.directory = Some(directory.into());
+        let mut next = Process::open(std::process::id()).unwrap().unwrap();
+        next.command = "sleep 60".into();
+        next.directory = Some("/srv/beta".into());
+        let mut output = Vec::new();
+        prompt::ask(
+            Path::new("/srv/alpha"),
+            &[process, next],
+            &mut &b"n\n"[..],
+            &mut output,
+            width,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            width == 0
+                || output.lines().all(|line| line.starts_with('/')
+                    || line.starts_with("Stop")
+                    || line.chars().count() <= width),
+            "{output}"
+        );
+        assert!(output.contains("sleep 60"), "{output}");
+        assert!(!output.contains("hidden"), "{output}");
+        output
+            .lines()
+            .filter(|line| line.starts_with("| "))
+            .map(|line| {
+                line.split('|')
+                    .map(|cell| cell.trim().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|cells| cells[1] != "PID" && cells[2] != "sleep 60")
+            .map(|cells| [cells[2].clone(), cells[3].clone()])
+            .collect::<Vec<_>>()
+    };
+    let commands = |rows: Vec<[String; 2]>| {
+        rows.into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        commands(shown("node worker.js", "/srv", 100)),
+        ["node worker.js"]
+    );
+    assert_eq!(
+        commands(shown("node -e\ntwo\nthree\nfour\nfive", "/srv", 100)),
+        ["node -e", "two", "three", "four", "five"]
+    );
+    assert_eq!(
+        commands(shown("node -e\ntwo\nthree\nfour\nfive\nhidden", "/srv", 0)),
+        ["node -e", "two", "three", "four", "five…"]
+    );
+    let narrow = commands(shown(
+        &format!("{}\ntwo\nthree", "long argument ".repeat(20)),
+        "/srv/alpha",
+        60,
+    ));
+    assert_eq!(narrow.len(), 3);
+    assert!(narrow[0].starts_with("long argument") && narrow[0].ends_with('…'));
+    let rows = shown("node", "/srv\ntwo\nthree\nfour\nfive\nhidden", 100);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[4], ["".to_owned(), "five…".to_owned()]);
+    // Two long columns share the width.
+    let rows = shown(&"c".repeat(200), &format!("/{}", "d".repeat(200)), 80);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].iter().all(|cell| cell.ends_with('…')));
+}

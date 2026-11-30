@@ -73,8 +73,8 @@ pub fn worktrees(target: &Path, include: bool, cancel: &Cancellation) -> Result<
     for attempt in 0..4 {
         match list_worktrees(target, cancel) {
             Ok(paths) => return Ok(paths),
-            Err(error @ Error::Command { .. }) if attempt < 3 => {
-                log::warn!("discover worktrees: {error}; listing again");
+            Err(error @ Error::Listing(_)) if attempt < 3 => {
+                log::warn!("{error}; listing again");
                 cancel.wait(Duration::from_millis(100 << attempt));
                 cancel.check()?;
             }
@@ -86,11 +86,16 @@ pub fn worktrees(target: &Path, include: bool, cancel: &Cancellation) -> Result<
 
 pub(crate) fn list_worktrees(target: &Path, cancel: &Cancellation) -> Result<Vec<PathBuf>> {
     let mut command = command(target);
+    listing(target, &mut command, cancel)
+}
+
+fn listing(target: &Path, command: &mut Command, cancel: &Cancellation) -> Result<Vec<PathBuf>> {
     command.args(["worktree", "list", "--porcelain", "-z"]);
-    Ok(parse_worktrees(
-        target,
-        &subprocess::output(&mut command, cancel)?,
-    ))
+    let data = subprocess::output(command, cancel).map_err(|error| match error {
+        Error::Cancelled => error,
+        error => Error::Listing(Box::new(error)),
+    })?;
+    Ok(parse_worktrees(target, &data))
 }
 
 /// The child accesses its parent's retained backing descriptor, never a served
@@ -107,11 +112,7 @@ pub(crate) fn backing_worktrees(
         backing.as_raw_fd()
     ));
     let mut command = command(&native);
-    command.args(["worktree", "list", "--porcelain", "-z"]);
-    Ok(parse_worktrees(
-        target,
-        &subprocess::output(&mut command, cancel)?,
-    ))
+    listing(target, &mut command, cancel)
 }
 
 pub(crate) fn metadata_path(

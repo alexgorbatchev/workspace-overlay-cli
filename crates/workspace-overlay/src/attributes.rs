@@ -3,7 +3,6 @@ use crate::{
     file::OpenFile,
     view::{View, errno, relative},
 };
-use cap_fs_ext::{DirExt, SystemTimeSpec};
 use cap_std::fs::{Permissions, PermissionsExt};
 use fuser::{FileAttr, TimeOrNow};
 use rustix::{
@@ -29,13 +28,11 @@ impl Change {
         Ok(())
     }
 }
-fn spec(time: &TimeOrNow) -> SystemTimeSpec {
-    match time {
-        TimeOrNow::Now => SystemTimeSpec::SymbolicNow,
-        TimeOrNow::SpecificTime(time) => {
-            SystemTimeSpec::Absolute(cap_std::time::SystemTime::from_std(*time))
-        }
-    }
+fn timestamps(change: &Change) -> io::Result<Timestamps> {
+    Ok(Timestamps {
+        last_access: timestamp(change.atime.as_ref())?,
+        last_modification: timestamp(change.mtime.as_ref())?,
+    })
 }
 fn timestamp(time: Option<&TimeOrNow>) -> io::Result<Timespec> {
     match time {
@@ -95,13 +92,7 @@ impl OpenFile {
                 rustix::fs::fchmod(file, Mode::from_bits_truncate(mode))?;
             }
             if change.atime.is_some() || change.mtime.is_some() {
-                rustix::fs::futimens(
-                    file,
-                    &Timestamps {
-                        last_access: timestamp(change.atime.as_ref())?,
-                        last_modification: timestamp(change.mtime.as_ref())?,
-                    },
-                )?;
+                rustix::fs::futimens(file, &timestamps(change)?)?;
             }
             Ok(())
         })?;
@@ -147,19 +138,21 @@ impl View {
         }
         let last = parts.last().expect("nonempty resolution");
         let root = &self.layers[last.layer].root;
-        if change.uid.is_some() || change.gid.is_some() {
-            // Resolve the parent through the directory capability; chownat
-            // with NOFOLLOW modifies a final symlink without traversing it.
-            let parent = root.open_dir(
+        // Resolve the parent through the directory capability; NOFOLLOW modifies
+        // a final symlink without traversing it.
+        let parent = || {
+            root.open_dir(
                 path.parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
-            )?;
-            let name = path
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("."));
+            )
+        };
+        let name = path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("."));
+        if change.uid.is_some() || change.gid.is_some() {
             rustix::fs::chownat(
-                &parent,
+                &parent()?,
                 name,
                 change.uid.map(Uid::from_raw),
                 change.gid.map(Gid::from_raw),
@@ -170,10 +163,11 @@ impl View {
             root.set_permissions(&path, Permissions::from_mode(mode & 0o7777))?;
         }
         if change.atime.is_some() || change.mtime.is_some() {
-            root.set_times(
-                &path,
-                change.atime.as_ref().map(spec),
-                change.mtime.as_ref().map(spec),
+            rustix::fs::utimensat(
+                &parent()?,
+                name,
+                &timestamps(change)?,
+                AtFlags::SYMLINK_NOFOLLOW,
             )?;
         }
         self.sniffs.clear();

@@ -86,3 +86,59 @@ fn source_events_use_retained_backing_handles_and_git_registrations_are_classifi
     assert!(cancelled.wait(Duration::from_secs(2)));
     drop(notifications);
 }
+
+#[test]
+fn a_directory_recreated_at_a_watched_path_is_watched_again() {
+    fs::create_dir_all(".tmp").unwrap();
+    let temp = tempfile::tempdir_in(".tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    for path in ["project", "overlay/nested"] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    let view = Arc::new(
+        View::open(&Selection {
+            root: root.clone(),
+            project: "project".into(),
+            target: root.join("project"),
+            markers: vec![],
+            sources: vec![Source {
+                name: "overlay".into(),
+                path: root.join("overlay"),
+                glob: "**/*".into(),
+            }],
+        })
+        .unwrap(),
+    );
+    let mut notifications = Notifications::new().unwrap();
+    notifications.add_sources(&view).unwrap();
+    notifications.sync().unwrap();
+    // Gone and back before anything looks.
+    fs::remove_dir(root.join("overlay/nested")).unwrap();
+    fs::create_dir(root.join("overlay/nested")).unwrap();
+    while let Some(event) = notifications.receive(Duration::from_millis(200)).unwrap() {
+        event.unwrap();
+    }
+    notifications.sync().unwrap();
+    fs::write(root.join("overlay/nested/file"), b"").unwrap();
+    let event = notifications
+        .receive(Duration::from_secs(2))
+        .unwrap()
+        .expect("the recreated directory is watched")
+        .unwrap();
+    assert!(event.paths[0].ends_with("nested/file"), "{event:?}");
+    // Lost events and a stop request that came too early are noticed as well.
+    let metadata = notify::Event::new(notify::EventKind::Modify(
+        notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Any),
+    ))
+    .add_path(event.paths[0].clone());
+    assert!(!notifications.relevant(&metadata));
+    let cancelled = crate::Cancellation::default();
+    let stop = root.join("stop");
+    notifications.check_stop();
+    notifications.set_control(&root, &stop, cancelled.clone());
+    notifications.check_stop();
+    assert!(!cancelled.is_cancelled());
+    fs::write(&stop, b"").unwrap();
+    notifications.check_stop();
+    assert!(cancelled.is_cancelled());
+}

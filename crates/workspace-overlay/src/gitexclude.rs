@@ -114,12 +114,8 @@ impl Exclude {
             return Ok(());
         }
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW);
+        // The directory capability keeps a linked file inside the directory.
+        options.read(true).write(true).create(true).mode(0o644);
         let name = self
             .path
             .file_name()
@@ -162,6 +158,9 @@ impl Exclude {
         self.update(&[])
     }
     pub fn restore(path: &Path, block: &[u8]) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
         let mut file = Self::at(path)?;
         file.block = block.into();
         file.close()

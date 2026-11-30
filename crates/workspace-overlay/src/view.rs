@@ -1,12 +1,13 @@
 //! Preopened source directories, visibility, and stable native identities.
 use crate::{
     Result,
-    config::{Selection, pattern},
+    config::Selection,
+    display,
+    glob::Pattern,
     markers::{Markers, Section},
     sniff,
 };
 use cap_std::fs::{Dir, FileType, Metadata, MetadataExt};
-use globset::GlobMatcher;
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -44,17 +45,18 @@ pub(crate) struct Layer {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) root: Dir,
-    matcher: Option<GlobMatcher>,
-    glob: String,
+    matcher: Option<Pattern>,
     visible: RwLock<BTreeSet<PathBuf>>,
 }
 impl Layer {
     fn includes(&self, path: &Path) -> bool {
         self.matcher.is_none() || self.visible.read().contains(path)
     }
-    fn refresh(&self) -> io::Result<()> {
+    /// Re-read which source paths are visible, returning the top-level names
+    /// holding what was or is now visible. Contents can have changed as well.
+    fn refresh(&self) -> io::Result<BTreeSet<PathBuf>> {
         let Some(matcher) = &self.matcher else {
-            return Ok(());
+            return Ok(BTreeSet::new());
         };
         let mut visible = BTreeSet::from([PathBuf::from(".")]);
         let mut directories = vec![PathBuf::from(".")];
@@ -65,10 +67,14 @@ impl Layer {
                 if git_metadata(&child) {
                     continue;
                 }
-                if entry.file_type()?.is_dir() {
+                let kind = entry.file_type()?;
+                if kind.is_dir() && matcher.may_contain(&child) {
                     directories.push(child.clone());
                 }
-                if matcher.is_match(&child) {
+                let directory = kind.is_dir()
+                    || (kind.is_symlink()
+                        && self.root.metadata(&child).is_ok_and(|info| info.is_dir()));
+                if matcher.selects(&child, directory) {
                     let mut name = child.as_path();
                     while !name.as_os_str().is_empty() {
                         visible.insert(name.into());
@@ -80,8 +86,20 @@ impl Layer {
                 }
             }
         }
-        *self.visible.write() = visible;
-        Ok(())
+        let mut current = self.visible.write();
+        let touched = current
+            .iter()
+            .chain(&visible)
+            .filter(|path| {
+                *path != Path::new(".")
+                    && path
+                        .parent()
+                        .is_some_and(|above| above.as_os_str().is_empty())
+            })
+            .cloned()
+            .collect();
+        *current = visible;
+        Ok(touched)
     }
 }
 
@@ -146,7 +164,6 @@ impl View {
             path: selection.target.clone(),
             root: Dir::open_ambient_dir(&selection.target, cap_std::ambient_authority())?,
             matcher: None,
-            glob: String::new(),
             visible: RwLock::new(BTreeSet::new()),
         }];
         for source in &selection.sources {
@@ -154,8 +171,7 @@ impl View {
                 name: source.name.clone(),
                 path: source.path.clone(),
                 root: Dir::open_ambient_dir(&source.path, cap_std::ambient_authority())?,
-                matcher: Some(pattern(&source.glob)?),
-                glob: source.glob.clone(),
+                matcher: Some(Pattern::new(&source.glob)?),
                 visible: RwLock::new(BTreeSet::new()),
             });
         }
@@ -174,27 +190,52 @@ impl View {
         view.refresh_paths()?;
         Ok(view)
     }
+    /// Re-read overlay visibility and bring the Git exclusions up to date.
     pub fn refresh_paths(&self) -> io::Result<()> {
-        self.sniffs.clear();
-        if let Some(cache) = self.cache.read().upgrade() {
-            cache.flush();
-        }
+        let mut touched = BTreeSet::new();
         for layer in &self.layers {
-            layer.refresh()?;
+            match layer.refresh() {
+                Ok(names) => touched.extend(names),
+                Err(error) => {
+                    // A partial refresh cannot identify every change.
+                    self.invalidate(None);
+                    return Err(error);
+                }
+            }
         }
         self.exclude_clean.store(false, Ordering::Release);
-        self.refresh_exclude().map_err(io::Error::other)
+        let refreshed = self.refresh_exclude().map_err(io::Error::other);
+        self.invalidate(Some(touched.into_iter().collect()));
+        refreshed
     }
-    pub(crate) fn changed(&self, layer: usize) -> io::Result<()> {
+    /// Drop cached metadata of the given paths, or of everything.
+    fn invalidate(&self, paths: Option<Vec<PathBuf>>) {
         self.sniffs.clear();
         if let Some(cache) = self.cache.read().upgrade() {
-            cache.flush();
+            match paths {
+                Some(paths) => cache.changed(paths),
+                None => cache.flush(),
+            }
         }
-        self.exclude_clean.store(false, Ordering::Release);
+    }
+    /// Whether an overlay provides this path.
+    fn overlays(&self, path: &Path) -> bool {
+        !git_metadata(path) && self.layers[1..].iter().any(|layer| layer.includes(path))
+    }
+    /// Bring the view up to date after a mutation in a layer. A project change
+    /// matters only where an overlay provides the same path, because that
+    /// decides whether Git must ignore it.
+    pub(crate) fn changed(&self, layer: usize, paths: &[&Path]) -> io::Result<()> {
         if layer > 0 {
-            self.refresh_paths()?;
+            return self.refresh_paths();
         }
-        Ok(())
+        let mut refreshed = Ok(());
+        if paths.iter().any(|path| self.overlays(path)) {
+            self.exclude_clean.store(false, Ordering::Release);
+            refreshed = self.refresh_exclude().map_err(io::Error::other);
+        }
+        self.invalidate(Some(paths.iter().map(|path| path.to_path_buf()).collect()));
+        refreshed
     }
     /// Retrieve a watcher or invalidation failure. Failure disables metadata
     /// timeouts and flushes entries already published to the kernel.
@@ -245,6 +286,8 @@ impl View {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
                             patterns.insert(crate::gitexclude::pattern(path.as_os_str())?);
                         }
+                        // A project file stands where the overlay has a directory.
+                        Err(error) if error.kind() == io::ErrorKind::NotADirectory => {}
                         Err(error) => return Err(error.into()),
                         Ok(_) => {
                             if entry.file_type()?.is_dir() {
@@ -350,7 +393,7 @@ impl View {
         if self.layers[index]
             .matcher
             .as_ref()
-            .is_some_and(|matcher| !matcher.is_match(path))
+            .is_some_and(|matcher| !matcher.is_match(&path))
         {
             return Err(errno(libc::EPERM));
         }
@@ -390,6 +433,8 @@ impl View {
             b"",
         )
     }
+    /// Whether overlays cannot ever contribute at this path, as a source file
+    /// or as an ancestor directory of one.
     pub(crate) fn project_namespace(&self, path: &Path) -> bool {
         let Ok(path) = relative(path) else {
             return false;
@@ -398,26 +443,12 @@ impl View {
         if git_metadata(path) {
             return true;
         }
-        for layer in &self.layers[1..] {
-            let glob = &layer.glob;
-            let prefix = if let Some(at) = glob.find(['*', '?', '[', '{', '\\']) {
-                let Some(slash) = glob[..at].rfind('/') else {
-                    return false;
-                };
-                &glob[..slash]
-            } else {
-                glob
-            };
-            let prefix = Path::new(prefix);
-            if path == Path::new(".")
-                || prefix.as_os_str().is_empty()
-                || path.starts_with(prefix)
-                || prefix.starts_with(path)
-            {
-                return false;
-            }
-        }
-        true
+        self.layers[1..].iter().all(|layer| {
+            layer
+                .matcher
+                .as_ref()
+                .is_some_and(|matcher| !matcher.may_reach(path))
+        })
     }
     pub(crate) fn notice(
         &self,
@@ -447,15 +478,14 @@ impl View {
             return Ok(None);
         }
         let mut notice = format!(
-            "workspace-overlay cannot show {:?}.\n\nThis path exists in more than one layer and at least one copy is a binary\nfile. Colliding text files are joined end to end, but binary files cannot be\njoined, so this path shows this message until the collision is resolved.\n\nCopies of this path:\n",
-            path.as_os_str()
+            "workspace-overlay cannot show \"{}\".\n\nThis path exists in more than one layer and at least one copy is a binary\nfile. Colliding text files are joined end to end, but binary files cannot be\njoined, so this path shows this message until the collision is resolved.\n\nCopies of this path:\n",
+            path.display().to_string().escape_default()
         );
         for (part, binary) in parts.iter().zip(kinds) {
-            let location = self.layers[part.layer].path.join(path);
-            // Display only: raw native paths remain authoritative in operations.
+            let location = display(&self.layers[part.layer].path.join(path));
             notice.push_str(&format!(
                 "  - {} ({}, {})\n",
-                location.display(),
+                location,
                 if part.layer == 0 {
                     "project"
                 } else {

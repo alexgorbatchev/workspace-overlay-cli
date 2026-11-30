@@ -1,9 +1,5 @@
 //! Comment-delimited contributions and strict, byte-preserving document saves.
-use crate::{
-    Result,
-    config::{MarkerRule, pattern},
-};
-use globset::GlobMatcher;
+use crate::{Result, config::MarkerRule, glob::Pattern};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -38,7 +34,7 @@ impl Section {
 
 #[derive(Debug)]
 pub struct Rule {
-    matcher: GlobMatcher,
+    matcher: Pattern,
     start: String,
     end: String,
 }
@@ -76,14 +72,14 @@ impl Markers {
         let mut rules = Vec::new();
         for rule in custom {
             rules.push(Arc::new(Rule {
-                matcher: pattern(&rule.glob)?,
+                matcher: Pattern::new(&rule.glob)?,
                 start: rule.start.clone(),
                 end: rule.end.clone(),
             }));
         }
         for (glob, start, end) in defaults {
             rules.push(Arc::new(Rule {
-                matcher: pattern(glob)?,
+                matcher: Pattern::new(glob)?,
                 start: start.into(),
                 end: end.into(),
             }));
@@ -135,6 +131,37 @@ fn substitute(template: &str, section: &Section) -> Vec<u8> {
     }
     bytes.extend_from_slice(rest);
     bytes
+}
+
+/// A marker line with any path in place of its `{path}`.
+struct Delimiter {
+    before: Vec<u8>,
+    after: Option<Vec<u8>>,
+}
+impl Delimiter {
+    fn new(template: &str, section: &Section) -> Self {
+        match template.split_once("{path}") {
+            // Without the overlay's name the path alone identifies the section.
+            Some((before, after)) if before.contains("{name}") => Self {
+                before: substitute(before, section),
+                after: Some(substitute(after, section)),
+            },
+            _ => Self {
+                before: substitute(template, section),
+                after: None,
+            },
+        }
+    }
+    fn matches(&self, line: &[u8]) -> bool {
+        match &self.after {
+            None => line == self.before,
+            Some(after) => {
+                line.len() >= self.before.len() + after.len()
+                    && line.starts_with(&self.before)
+                    && line.ends_with(after)
+            }
+        }
+    }
 }
 
 impl Rule {
@@ -192,39 +219,50 @@ impl Rule {
         }
         Ok(output)
     }
-    /// Recognize complete marker lines in source order. Unlike prefix matching,
-    /// this cannot accept another overlay's name or a damaged path/suffix.
+    /// Recognize marker lines in source order. A marker names its overlay and
+    /// ends like its template; the path between can differ, as it does in a
+    /// document copied from another worktree, and the line can end in CRLF.
+    /// Another overlay's name or a damaged marker is never accepted.
     pub fn parse(&self, data: &[u8], sections: &[Section]) -> io::Result<Vec<(usize, Vec<u8>)>> {
         let first = sections.first().ok_or_else(denied)?;
         if sections.len() == 1 {
             return Ok(vec![(first.layer, data.into())]);
         }
-        let delimiters: Vec<_> = sections[1..].iter().map(|s| self.delimiters(s)).collect();
+        let delimiters: Vec<_> = sections[1..]
+            .iter()
+            .map(|section| {
+                (
+                    Delimiter::new(&self.start, section),
+                    Delimiter::new(&self.end, section),
+                )
+            })
+            .collect();
         let mut spans = Vec::new();
         let mut expected = 0;
         let mut opening = None;
         let mut offset = 0;
         for line in data.split_inclusive(|b| *b == b'\n') {
             let text = line.strip_suffix(b"\n").unwrap_or(line);
+            let text = text.strip_suffix(b"\r").unwrap_or(text);
             if let Some((start, end)) = delimiters.get(expected) {
-                if opening.is_none() && text == start {
+                if opening.is_none() && start.matches(text) {
                     if !line.ends_with(b"\n") {
                         return Err(denied());
                     }
                     opening = Some((offset, offset + line.len()));
-                } else if opening.is_some() && text == end {
+                } else if opening.is_some() && end.matches(text) {
                     let (start, content) = opening.take().expect("open section");
                     spans.push((start, content, offset, offset + line.len()));
                     expected += 1;
                 } else if delimiters
                     .iter()
-                    .any(|(start, end)| text == start || text == end)
+                    .any(|(start, end)| start.matches(text) || end.matches(text))
                 {
                     return Err(denied());
                 }
             } else if delimiters
                 .iter()
-                .any(|(start, end)| text == start || text == end)
+                .any(|(start, end)| start.matches(text) || end.matches(text))
             {
                 return Err(denied());
             }

@@ -47,9 +47,10 @@ fn abandoned_registry_recovers_mounts_before_owned_exclusions_and_retains_user_b
     let mut mounted = view.mount().unwrap();
     let status = management::status(&store, &selection, false, &Cancellation::default()).unwrap();
     assert_eq!(status.len(), 1);
-    assert_eq!(status[0].target, target);
+    let row = status[0].as_ref().unwrap();
+    assert_eq!(row.target, target);
     assert_eq!(
-        status[0].filesystem.as_deref(),
+        row.filesystem.as_deref(),
         Some(std::ffi::OsStr::new(mounts::FILESYSTEM_TYPE))
     );
     let cancelled = Cancellation::default();
@@ -64,7 +65,7 @@ fn abandoned_registry_recovers_mounts_before_owned_exclusions_and_retains_user_b
     assert!(store.read(&root, "project").unwrap().is_none());
     let status = management::status(&store, &selection, false, &Cancellation::default()).unwrap();
     assert_eq!(status.len(), 1);
-    assert!(status[0].filesystem.is_none());
+    assert!(status[0].as_ref().unwrap().filesystem.is_none());
     management::unmount(&store, &selection, false, None, &Cancellation::default()).unwrap();
 }
 
@@ -117,4 +118,72 @@ fn recovery_retains_record_and_exclusion_on_foreign_mount_or_changed_block() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn inspecting_an_unused_workspace_leaves_no_state_behind() {
+    fs::create_dir_all(".tmp").unwrap();
+    let temp = tempfile::tempdir_in(".tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let target = root.join("project");
+    fs::create_dir(&target).unwrap();
+    let selection = Selection {
+        root: root.clone(),
+        project: "project".into(),
+        target,
+        markers: vec![],
+        sources: vec![],
+    };
+    let store = Store::new(root.join("absent/state")).unwrap();
+    let cancel = Cancellation::default();
+    let rows = management::status(&store, &selection, true, &cancel).unwrap();
+    assert!(rows[0].as_ref().unwrap().filesystem.is_none());
+    management::unmount(&store, &selection, true, None, &cancel).unwrap();
+    assert!(!root.join("absent").exists());
+}
+
+#[test]
+fn records_written_by_the_go_implementation_are_read_and_recovered() {
+    fs::create_dir_all(".tmp").unwrap();
+    let temp = tempfile::tempdir_in(".tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let target = root.join("project");
+    fs::create_dir_all(target.join(".git/info")).unwrap();
+    let exclude = target.join(".git/info/exclude");
+    let block = "\n# begin workspace-overlay 4142\n/.agents\n# end workspace-overlay 4142\n";
+    fs::write(&exclude, format!("user\n{block}")).unwrap();
+    let store = Store::new(root.join("state")).unwrap();
+    let mut owner = store.open(&root, "project").unwrap();
+    let file = owner.file().to_owned();
+    owner.unlock().unwrap();
+    // The shared key and fields: a recorded mount, one without exclusions, and
+    // an empty record, which Go writes as null.
+    let go = |mounts: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "root": root, "project": "project", "mounts": mounts,
+        }))
+        .unwrap()
+    };
+    fs::write(&file, go(serde_json::Value::Null)).unwrap();
+    assert!(
+        store
+            .read(&root, "project")
+            .unwrap()
+            .unwrap()
+            .mounts
+            .is_empty()
+    );
+    let gone = root.join("gone/.git/info/exclude");
+    fs::write(
+        &file,
+        go(serde_json::json!([
+            {"target": target, "exclude": exclude, "block": block},
+            {"target": root.join("linked"), "exclude": gone},
+        ])),
+    )
+    .unwrap();
+    fs::create_dir(root.join("linked")).unwrap();
+    management::recover(&store, &root, "project", None, &Cancellation::default()).unwrap();
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), "user\n");
+    assert_eq!(fs::read_dir(store.directory()).unwrap().count(), 0);
 }

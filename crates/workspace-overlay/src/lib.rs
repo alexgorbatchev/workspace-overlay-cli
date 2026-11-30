@@ -4,6 +4,7 @@ pub mod config;
 mod file;
 mod filesystem;
 pub mod fixture;
+pub mod glob;
 pub mod markers;
 mod mount;
 mod mutations;
@@ -18,6 +19,7 @@ pub mod holders;
 pub mod management;
 mod metadata;
 pub mod mounts;
+mod nodes;
 mod notifications;
 pub mod registry;
 pub mod session;
@@ -59,13 +61,16 @@ pub enum Error {
     },
     #[error(transparent)]
     Failures(#[from] Failures),
-    #[error("{program:?} failed ({status}): {}", String::from_utf8_lossy(stderr).trim())]
+    #[error("{}", command_failure(status, stderr))]
     Command {
         program: std::ffi::OsString,
         status: std::process::ExitStatus,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     },
+    /// Git refused to list a project's worktrees, possibly only in passing.
+    #[error("discover worktrees: {0}")]
+    Listing(#[source] Box<Error>),
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -73,11 +78,19 @@ pub enum Error {
     #[error(transparent)]
     Toml(#[from] toml::de::Error),
     #[error(transparent)]
-    Glob(#[from] globset::Error),
-    #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Watch(#[from] notify::Error),
+}
+fn command_failure(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
+    let ended = match status.code() {
+        Some(code) => format!("exit status {code}"),
+        None => status.to_string(),
+    };
+    match String::from_utf8_lossy(stderr).trim() {
+        "" => ended,
+        detail => format!("{ended}: {detail}"),
+    }
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -88,7 +101,7 @@ impl std::fmt::Display for Failures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (index, error) in self.0.iter().enumerate() {
             if index > 0 {
-                write!(f, "; ")?;
+                writeln!(f)?;
             }
             write!(f, "{error}")?;
         }
@@ -100,6 +113,17 @@ impl std::error::Error for Failures {
         self.0.first().map(|error| error as _)
     }
 }
+/// Name a path for people: a path inside the home directory starts with `~`.
+pub(crate) fn display(path: &std::path::Path) -> String {
+    let Some(home) = dirs::home_dir().filter(|home| !home.as_os_str().is_empty()) else {
+        return path.display().to_string();
+    };
+    match path.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
 pub(crate) fn failures(mut errors: Vec<Error>) -> Result<()> {
     match errors.len() {
         0 => Ok(()),
@@ -108,6 +132,14 @@ pub(crate) fn failures(mut errors: Vec<Error>) -> Result<()> {
     }
 }
 impl Error {
+    /// Whether an external program could not be found.
+    pub(crate) fn missing_program(&self) -> bool {
+        match self {
+            Self::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Self::Context { source, .. } => source.missing_program(),
+            _ => false,
+        }
+    }
     pub(crate) fn context(self, context: impl Into<String>) -> Self {
         Self::Context {
             context: context.into(),

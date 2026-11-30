@@ -1,5 +1,5 @@
 //! Mount holders with retained Linux pidfds, safe against PID reuse during confirmation.
-use crate::{Cancellation, Error, Result, mounts, subprocess};
+use crate::{Cancellation, Error, Result, display, mounts, subprocess};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
@@ -42,17 +42,19 @@ impl Process {
             return Ok(None);
         }
         let path = PathBuf::from(format!("/proc/{pid}"));
-        let command = match fs::read(path.join("cmdline")) {
-            Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        // A process that exits meanwhile reports ESRCH here, not a missing file.
+        let Ok(command) = fs::read(path.join("cmdline")) else {
+            return Ok(None);
         };
         let command = command
             .into_iter()
             .map(|byte| if byte == 0 { b' ' } else { byte })
             .collect::<Vec<_>>();
         process.command = OsString::from_vec(if command.trim_ascii().is_empty() {
-            fs::read(path.join("comm"))?.trim_ascii().to_owned()
+            let Ok(name) = fs::read(path.join("comm")) else {
+                return Ok(None);
+            };
+            name.trim_ascii().to_owned()
         } else {
             command.trim_ascii().to_owned()
         });
@@ -113,10 +115,7 @@ pub fn find(target: &Path, cancel: &Cancellation) -> Result<Vec<Process>> {
             Vec::new()
         }
         Err(error) => {
-            return Err(error.context(format!(
-                "list processes using {}; fuser must be installed",
-                target.display()
-            )));
+            return Err(error.context(format!("list processes using {}", display(target))));
         }
     };
     let mut found = Vec::new();

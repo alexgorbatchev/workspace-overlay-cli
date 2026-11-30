@@ -84,6 +84,7 @@ impl<'a> RequestWithSender<'a> {
                     | ll::Operation::ReadDir(_)
                     | ll::Operation::BatchForget(_)
                     | ll::Operation::Forget(_)
+                    | ll::Operation::Interrupt(_)
                     | ll::Operation::Write(_)
                     | ll::Operation::FSync(_)
                     | ll::Operation::FSyncDir(_)
@@ -114,9 +115,9 @@ impl<'a> RequestWithSender<'a> {
                 return Err(Errno::EIO);
             }
 
-            ll::Operation::Interrupt(_) => {
-                // TODO: handle FUSE_INTERRUPT
-                return Err(Errno::ENOSYS);
+            ll::Operation::Interrupt(x) => {
+                // An interrupt is answered by the reply to the request it names.
+                filesystem.interrupt(self.request_header(), x.unique());
             }
 
             ll::Operation::Lookup(x) => {

@@ -1,14 +1,13 @@
 use crate::{
     config::{Selection, Source},
-    file::Lock,
     view::View,
 };
 use std::{fs, path::Path, sync::Arc};
 
-fn acquire_after_last_close(file: &crate::file::OpenFile, lock: Lock) {
+fn acquire_after_last_close(file: &crate::file::OpenFile) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
-        match file.set_lock(lock, false) {
+        match file.lock(libc::F_WRLCK) {
             Ok(()) => return,
             Err(error)
                 if error.raw_os_error() == Some(libc::EAGAIN)
@@ -70,10 +69,19 @@ fn descriptor_operations_retain_native_identity_and_reject_staged_files() {
         staged.allocate(0, 4096, 0).unwrap_err().raw_os_error(),
         Some(libc::ENOTSUP)
     );
-    assert_eq!(
-        staged.seek(0, libc::SEEK_DATA).unwrap_err().raw_os_error(),
-        Some(libc::ENOTSUP)
-    );
+    // Staged content has no holes.
+    assert_eq!(staged.seek(0, libc::SEEK_DATA).unwrap(), 0);
+    assert_eq!(staged.seek(3, libc::SEEK_HOLE).unwrap(), 11);
+    for (offset, whence, code) in [
+        (11, libc::SEEK_DATA, libc::ENXIO),
+        (-1, libc::SEEK_HOLE, libc::ENXIO),
+        (0, libc::SEEK_END, libc::EINVAL),
+    ] {
+        assert_eq!(
+            staged.seek(offset, whence).unwrap_err().raw_os_error(),
+            Some(code)
+        );
+    }
     assert!(file.ioctl(0x1234, 0, &[], 0).is_err());
     let (_, flags) = file
         .ioctl(
@@ -94,105 +102,44 @@ fn descriptor_operations_retain_native_identity_and_reject_staged_files() {
 }
 
 #[test]
-fn open_description_locks_conflict_without_cross_handle_release() {
-    let (_temp, view) = setup();
-    let first = view
-        .open_file(Path::new("native"), libc::O_RDWR, 0)
+fn whole_file_locks_conflict_per_open_description_on_native_and_merged_files() {
+    let (temp, view) = setup();
+    for name in ["native", "merged"] {
+        let first = view.open_file(Path::new(name), libc::O_RDWR, 0).unwrap();
+        let second = view.open_file(Path::new(name), libc::O_RDWR, 0).unwrap();
+        first.lock(libc::F_WRLCK).unwrap();
+        assert_eq!(
+            second.lock(libc::F_RDLCK).unwrap_err().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+        let third = view.open_file(Path::new(name), libc::O_RDWR, 0).unwrap();
+        third.release().unwrap();
+        assert!(second.lock(libc::F_WRLCK).is_err());
+        first.lock(libc::F_UNLCK).unwrap();
+        first.lock(libc::F_RDLCK).unwrap();
+        second.lock(libc::F_RDLCK).unwrap();
+        assert_eq!(
+            first.lock(12345).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        second.release().unwrap();
+        // Other tests can fork between open and close. CLOEXEC releases their
+        // inherited references at exec, rather than at this parent's close.
+        acquire_after_last_close(&first);
+    }
+    // An explanation stands for no file, so nothing contends for it.
+    for (root, data) in [("project", &b"text"[..]), ("overlay", &b"\0"[..])] {
+        fs::write(temp.path().join(root).join("binary"), data).unwrap();
+    }
+    view.refresh_paths().unwrap();
+    let notice = view
+        .open_file(Path::new("binary"), libc::O_RDONLY, 0)
         .unwrap();
-    let second = view
-        .open_file(Path::new("native"), libc::O_RDWR, 0)
-        .unwrap();
-    let lock = Lock {
-        start: 2,
-        end: 5,
-        typ: libc::F_WRLCK,
-        pid: 0,
-    };
-    first.set_lock(lock, false).unwrap();
-    let conflict = second.get_lock(lock).unwrap();
-    assert_eq!(
-        (conflict.start, conflict.end, conflict.typ),
-        (2, 5, libc::F_WRLCK)
-    );
-    assert!(second.set_lock(lock, false).is_err());
-    let third = view
-        .open_file(Path::new("native"), libc::O_RDWR, 0)
-        .unwrap();
-    third.release().unwrap();
-    assert!(second.set_lock(lock, false).is_err());
-    first
-        .set_lock(
-            Lock {
-                typ: libc::F_UNLCK,
-                ..lock
-            },
-            false,
-        )
-        .unwrap();
-    assert_eq!(second.get_lock(lock).unwrap().typ, libc::F_UNLCK);
-    second.set_lock(lock, false).unwrap();
-    second.release().unwrap();
-    // Other tests can fork between open and close. CLOEXEC releases their
-    // inherited references at exec, rather than at this parent's close.
-    acquire_after_last_close(&first, lock);
-    first
-        .set_lock(
-            Lock {
-                typ: libc::F_UNLCK,
-                ..lock
-            },
-            false,
-        )
-        .unwrap();
-    first.set_lock(lock, true).unwrap();
-    assert!(
-        first
-            .get_lock(Lock {
-                start: 9,
-                end: 2,
-                ..lock
-            })
-            .is_err()
-    );
-    assert!(first.set_lock(Lock { typ: 12345, ..lock }, true).is_err());
-    first
-        .set_lock(
-            Lock {
-                typ: libc::F_UNLCK,
-                ..lock
-            },
-            true,
-        )
-        .unwrap();
-    let whole = Lock {
-        start: 0,
-        end: i64::MAX as u64,
-        ..lock
-    };
-    first.set_lock(whole, false).unwrap();
-    let conflict = second.get_lock(whole).unwrap_err();
-    assert_eq!(conflict.raw_os_error(), Some(libc::EBADF));
-    let fourth = view
-        .open_file(Path::new("native"), libc::O_RDWR, 0)
-        .unwrap();
-    let conflict = fourth.get_lock(whole).unwrap();
-    assert_eq!(
-        (conflict.start, conflict.end, conflict.typ),
-        (0, i64::MAX as u64, libc::F_WRLCK)
-    );
-    first
-        .set_lock(
-            Lock {
-                typ: libc::F_UNLCK,
-                ..whole
-            },
-            false,
-        )
-        .unwrap();
+    notice.lock(libc::F_WRLCK).unwrap();
 }
 
 #[test]
-fn forked_descriptor_keeps_native_ofd_lock_until_exec() {
+fn forked_descriptor_keeps_native_lock_until_exec() {
     use std::{
         io::{Read, Write},
         os::{
@@ -208,13 +155,7 @@ fn forked_descriptor_keeps_native_ofd_lock_until_exec() {
     let second = view
         .open_file(Path::new("native"), libc::O_RDWR, 0)
         .unwrap();
-    let lock = Lock {
-        start: 0,
-        end: i64::MAX as u64,
-        typ: libc::F_WRLCK,
-        pid: 0,
-    };
-    second.set_lock(lock, false).unwrap();
+    second.lock(libc::F_WRLCK).unwrap();
     let (mut ready, child_ready) = UnixStream::pair().unwrap();
     let (mut release, child_release) = UnixStream::pair().unwrap();
     ready
@@ -241,9 +182,9 @@ fn forked_descriptor_keeps_native_ofd_lock_until_exec() {
     let worker = std::thread::spawn(move || command.spawn().unwrap().wait().unwrap());
     ready.read_exact(&mut [0]).unwrap();
     second.release().unwrap();
-    let conflict = first.set_lock(lock, false);
+    let conflict = first.lock(libc::F_WRLCK);
     release.write_all(b"x").unwrap();
     assert!(worker.join().unwrap().success());
     assert_eq!(conflict.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
-    acquire_after_last_close(&first, lock);
+    acquire_after_last_close(&first);
 }

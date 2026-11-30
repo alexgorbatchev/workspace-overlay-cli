@@ -80,6 +80,14 @@ fn mime_magic_and_512_byte_text_policy() {
         b"\xff\xfe\0\0",
         b" <HtMl>\0",
         b"\n<?xml\0",
+        // Executable and archive names that the sniffing table does not know.
+        b"MZ is text",
+        b"fLaC is text",
+        b"!<arch> is text",
+        b"#!/bin/sh\n",
+        b"RIFF....text",
+        b"\x1b[0m escape sequences",
+        b"Rar!",
     ] {
         assert!(!sniff::binary(text), "{text:?}");
     }
@@ -92,6 +100,16 @@ fn mime_magic_and_512_byte_text_policy() {
         b"GIF89a",
         b"\x89PNG\r\n\x1a\n",
         b"PK\x03\x04",
+        b"BM",
+        b"ID3 text",
+        b"RIFF....WAVEfmt",
+        b"RIFF....AVI LIST",
+        b"RIFF....WEBPVP8 ",
+        b"FORM....AIFF",
+        b"\0\0\0\x10ftypmp42\0\0\0\0",
+        b"\0\0\0\x14ftypisom\0\0\0\0mp41",
+        b"..................................LP",
+        b"wOF2",
     ] {
         assert!(sniff::binary(data), "{data:?}");
     }

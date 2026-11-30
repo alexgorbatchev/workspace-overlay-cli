@@ -106,7 +106,14 @@ pub struct State {
     #[serde(with = "native_path")]
     pub root: PathBuf,
     pub project: String,
+    /// The Go implementation wrote `null` for a record without mounts.
+    #[serde(default, deserialize_with = "mounts_or_null")]
     pub mounts: Vec<MountRecord>,
+}
+fn mounts_or_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<MountRecord>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 impl State {
     fn validate(&self, root: &Path, project: &str) -> Result<()> {
@@ -132,13 +139,11 @@ pub struct Store {
     directory: PathBuf,
 }
 impl Store {
+    /// Name a state directory. It is created by the first owner, so inspecting
+    /// a workspace leaves no state behind.
     pub fn new(directory: PathBuf) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
         Ok(Self {
-            directory: fs::canonicalize(directory)?,
+            directory: crate::config::canonical(&std::path::absolute(directory)?),
         })
     }
     pub fn from_environment() -> Result<Self> {
@@ -157,7 +162,12 @@ impl Store {
         digest.update(root.as_os_str().as_bytes());
         digest.update([0]);
         digest.update(project.as_bytes());
-        self.directory.join(format!("{:x}.json", digest.finalize()))
+        let key: String = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.directory.join(format!("{key}.json"))
     }
     pub fn read(&self, root: &Path, project: &str) -> Result<Option<State>> {
         let data = match fs::read(self.file(root, project)) {
@@ -165,7 +175,8 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let state: State = serde_json::from_slice(&data)?;
+        let state: State = serde_json::from_slice(&data)
+            .map_err(|error| Error::from(error).context("read mount registry"))?;
         state.validate(root, project)?;
         Ok(Some(state))
     }
@@ -173,6 +184,10 @@ impl Store {
         if !root.is_absolute() {
             return Err(Error::Invalid("registry root must be absolute".into()));
         }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)?;
         let file = self.file(root, project);
         let lock_path = file.with_extension("json.lock");
         loop {
@@ -185,7 +200,11 @@ impl Store {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&lock_path)?;
             rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                .map_err(io::Error::from)?;
+                .map_err(|error| {
+                    Error::from(io::Error::from(error)).context(format!(
+                        "project {project} already has a running overlay process"
+                    ))
+                })?;
             let held = lock.metadata()?;
             let found = match fs::symlink_metadata(&lock_path) {
                 Ok(found) => found,
@@ -236,13 +255,10 @@ impl Store {
         if self.read(root, project)?.is_none() {
             return Ok(true);
         }
-        match self.acquire(root, project) {
-            Ok(mut abandoned) => {
-                abandoned.unlock()?;
-                return Ok(false);
-            }
-            Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
+        // A live owner holds the lock. If it can be taken, nobody would answer.
+        if let Ok(mut abandoned) = self.acquire(root, project) {
+            abandoned.unlock()?;
+            return Ok(false);
         }
         cancel.check()?;
         let record = self.file(root, project);

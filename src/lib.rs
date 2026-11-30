@@ -25,7 +25,11 @@ use workspace_overlay::{
 };
 
 pub const SKILL: &str = include_str!("../skills/workspace-overlay/SKILL.md");
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The release version, or the one a development build was stamped with.
+pub const VERSION: &str = match option_env!("WORKSPACE_OVERLAY_VERSION") {
+    Some(stamped) => stamped,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -64,26 +68,60 @@ pub fn report(mut error: Error, output: &mut impl Write) -> io::Result<()> {
         Error::Cleanup { operation, .. } => &mut **operation,
         other => other,
     };
-    if let Error::Arguments(arguments) = primary
-        && let Some(usage) = arguments.remove(ContextKind::Usage)
-    {
-        writeln!(
+    if let Error::Arguments(arguments) = primary {
+        if let Some(usage) = arguments.remove(ContextKind::Usage) {
+            writeln!(
+                output,
+                "{}",
+                cli_command_kit::display_message(&usage.to_string())
+            )?;
+        }
+        // The usage is already shown, and the line names its own severity.
+        let message = arguments.to_string();
+        let message = message
+            .split("\n\nFor more information")
+            .next()
+            .unwrap_or_default()
+            .trim();
+        return writeln!(
             output,
-            "{}",
-            cli_command_kit::display_message(&usage.to_string())
-        )?;
+            "ERR: {}",
+            cli_command_kit::display_message(message.strip_prefix("error: ").unwrap_or(message))
+        );
     }
     writeln!(
         output,
         "ERR: {}",
-        cli_command_kit::display_message(&error.to_string())
+        cli_command_kit::display_message(error.to_string().trim_end())
     )
+}
+
+/// Accept the boolean spellings of the flag package the options come from.
+fn boolean(text: &str) -> std::result::Result<bool, String> {
+    match text {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(false),
+        _ => Err("expected true or false".into()),
+    }
+}
+/// A switch that also takes an explicit value, as in `--worktrees=false`.
+fn switch(name: &'static str, default: &'static str, help: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .action(ArgAction::Set)
+        .value_parser(boolean)
+        .value_name("BOOL")
+        .num_args(0..=1)
+        .require_equals(true)
+        .default_missing_value("true")
+        .default_value(default)
+        .help(help)
 }
 
 pub fn help_options() -> HelpOptions {
     HelpOptions {
         skill: Some(
-            SkillSource::new("alexgorbatchev/workspace-overlay-cli-rust", "main")
+            SkillSource::new("alexgorbatchev/workspace-overlay-cli", "main")
                 .expect("the fixed skill source names a GitHub repository"),
         ),
         ..HelpOptions::default()
@@ -98,29 +136,23 @@ pub fn command(mode: Mode) -> Result<Command> {
     for action in ["mount", "unmount", "status"] {
         let mut child = Command::new(action)
             .about(format!("{action} configured project overlays"))
-            .arg(
-                Arg::new("worktrees")
-                    .long("worktrees")
-                    .action(ArgAction::Set)
-                    .value_parser(cli_command_kit::clap::value_parser!(bool))
-                    .num_args(0..=1)
-                    .require_equals(true)
-                    .default_missing_value("true")
-                    .default_value("true")
-                    .help("Include and monitor Git worktrees of each project"),
-            );
+            .arg(switch(
+                "worktrees",
+                "true",
+                "Include and monitor Git worktrees of each project",
+            ));
         if action == "mount" {
-            child = child.arg(
-                Arg::new("replace")
-                    .long("replace")
-                    .action(ArgAction::SetTrue)
-                    .help("Stop existing overlays before starting"),
-            );
+            child = child.arg(switch(
+                "replace",
+                "false",
+                "Stop existing overlays before starting",
+            ));
         }
         overlay = overlay.subcommand(child);
     }
     let root = Command::new("workspace-overlay")
-        .about("Serve agent files from workspace sources")
+        .bin_name("workspace-overlay")
+        .about("Serve agent files from a workspace source")
         .disable_version_flag(true)
         .arg(
             Arg::new("version")
@@ -207,14 +239,18 @@ pub fn run(
             let result = if action == "status" {
                 management::status(store, &selection, worktrees, cancel).and_then(|rows| {
                     for row in rows {
-                        writeln!(
-                            output,
-                            "{}\t{}",
-                            cli_command_kit::display_path(&row.target),
-                            row.filesystem
-                                .as_deref()
-                                .map_or_else(|| "unmounted".into(), |name| name.to_string_lossy())
-                        )?;
+                        match row {
+                            Ok(row) => writeln!(
+                                output,
+                                "{}\t{}",
+                                cli_command_kit::display_path(&row.target),
+                                row.filesystem.as_deref().map_or_else(
+                                    || "unmounted".into(),
+                                    |name| name.to_string_lossy()
+                                )
+                            )?,
+                            Err(error) => errors.push(error),
+                        }
                     }
                     Ok(())
                 })
@@ -275,10 +311,20 @@ fn emit(event: Event, output: &mut impl Write) -> workspace_overlay::Result<()> 
                 .collect::<Vec<_>>();
             writeln!(output, "Mounted {}; Ctrl-C to unmount.", paths.join(" + "))?;
         }
-        Event::Unmounted { target } => writeln!(
+        Event::Unregistered { target } => writeln!(
             output,
-            "Unmounted {}",
+            "Unmounted unregistered worktree {}",
             cli_command_kit::display_path(&target)
+        )?,
+        Event::Retrying(error) => writeln!(
+            output,
+            "{}; listing again",
+            cli_command_kit::display_message(&error.to_string())
+        )?,
+        Event::Reconciling(error) => writeln!(
+            output,
+            "filesystem notifications: {}; reconciling state",
+            cli_command_kit::display_message(&error.to_string())
         )?,
         Event::Skipped { target, reason } => writeln!(
             output,

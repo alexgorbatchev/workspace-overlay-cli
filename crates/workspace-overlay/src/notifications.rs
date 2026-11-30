@@ -3,7 +3,7 @@ use crate::{Error, Result, view::View};
 use cap_std::fs::{Dir, MetadataExt};
 use notify::{
     Event, EventKind, RecursiveMode, Watcher,
-    event::{MetadataKind, ModifyKind, RenameMode},
+    event::{ModifyKind, RenameMode},
 };
 use std::{
     collections::HashSet,
@@ -28,6 +28,16 @@ impl Root {
         PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
     }
 }
+/// Watch for changes only: reading a watched directory must not be an event, or
+/// looking at the sources would keep producing events of its own.
+pub(crate) fn changes(
+    handler: impl notify::EventHandler,
+) -> notify::Result<notify::RecommendedWatcher> {
+    notify::RecommendedWatcher::new(
+        handler,
+        notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
+    )
+}
 pub(crate) struct Notifications {
     watcher: Option<notify::RecommendedWatcher>,
     events: Receiver<notify::Result<Event>>,
@@ -47,7 +57,7 @@ impl Notifications {
             None::<(PathBuf, crate::Cancellation)>,
         ));
         let requested = stop.clone();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        let watcher = changes(move |event: notify::Result<Event>| {
             if let Ok(event) = &event
                 && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
                 && let Some((path, cancel)) = &*requested.read()
@@ -99,6 +109,14 @@ impl Notifications {
         self.control = Some(path.into());
         *self.stop.write() = Some((stop.into(), cancel));
     }
+    /// Observe a stop request whose notification was lost or came too early.
+    pub(crate) fn check_stop(&self) {
+        if let Some((path, cancel)) = &*self.stop.read()
+            && path.exists()
+        {
+            cancel.cancel();
+        }
+    }
     pub(crate) fn git_roots(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.roots.iter().filter(|root| root.git).map(Root::path)
     }
@@ -133,12 +151,27 @@ impl Notifications {
                 } else {
                     base.join(&relative)
                 });
-                for entry in root.directory.read_dir(&relative)? {
+                let entries = match root.directory.read_dir(&relative) {
+                    Ok(entries) => entries,
+                    // The directory went away since its parent was read.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && relative != Path::new(".") =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                for entry in entries {
                     let entry = entry?;
                     if entry.file_name() != std::ffi::OsStr::new(".git")
                         && entry.file_type()?.is_dir()
                     {
-                        pending.push(relative.join(entry.file_name()));
+                        pending.push(if relative == Path::new(".") {
+                            PathBuf::from(entry.file_name())
+                        } else {
+                            relative.join(entry.file_name())
+                        });
                     }
                 }
             }
@@ -173,8 +206,7 @@ impl Notifications {
     pub(crate) fn relevant(&self, event: &Event) -> bool {
         if matches!(
             event.kind,
-            EventKind::Access(_)
-                | EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions))
+            EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
         ) {
             return false;
         }
@@ -220,13 +252,28 @@ impl Notifications {
         }
         names
     }
-    pub(crate) fn receive(&self, timeout: Duration) -> Result<Option<notify::Result<Event>>> {
+    pub(crate) fn receive(&mut self, timeout: Duration) -> Result<Option<notify::Result<Event>>> {
         if self.overflow.swap(false, Ordering::AcqRel) {
             return Ok(Some(Err(notify::Error::generic(
                 "notification queue overflow; reconcile backing state",
             ))));
         }
         match self.events.recv_timeout(timeout) {
+            Ok(Ok(event)) if event.need_rescan() => Ok(Some(Err(notify::Error::generic(
+                "native event overflow; reconcile backing state",
+            )))),
+            Ok(Ok(event)) => {
+                // The kernel drops the watch of a directory that goes away, so
+                // one found at the same path later needs a watch of its own.
+                if matches!(
+                    event.kind,
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                ) {
+                    self.watched
+                        .retain(|path| !event.paths.iter().any(|gone| path.starts_with(gone)));
+                }
+                Ok(Some(Ok(event)))
+            }
             Ok(event) => Ok(Some(event)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(Error::Invalid(

@@ -5,7 +5,7 @@ use crate::{
     git,
     gitexclude::Exclude,
     mounts::{self, Confirm},
-    registry::Store,
+    registry::{State, Store},
 };
 use std::{
     collections::HashSet,
@@ -20,12 +20,11 @@ pub struct Status {
 }
 
 fn targets(
-    store: &Store,
+    state: Option<State>,
     selection: &Selection,
     worktrees: bool,
     cancel: &Cancellation,
 ) -> Result<Vec<PathBuf>> {
-    let state = store.read(&selection.root, &selection.project)?;
     let mut targets = match git::worktrees(&selection.target, worktrees, cancel) {
         Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
         Ok(targets) => targets,
@@ -42,14 +41,16 @@ fn targets(
     }
     Ok(targets)
 }
-/// Inspect registered and currently discoverable targets. No served pathname is opened here.
+/// Inspect registered and currently discoverable targets, each on its own. No
+/// served pathname is opened here.
 pub fn status(
     store: &Store,
     selection: &Selection,
     worktrees: bool,
     cancel: &Cancellation,
-) -> Result<Vec<Status>> {
-    targets(store, selection, worktrees, cancel)?
+) -> Result<Vec<Result<Status>>> {
+    let state = store.read(&selection.root, &selection.project)?;
+    Ok(targets(state, selection, worktrees, cancel)?
         .into_iter()
         .map(|target| {
             Ok(Status {
@@ -57,7 +58,7 @@ pub fn status(
                 target,
             })
         })
-        .collect()
+        .collect())
 }
 /// Recover an abandoned owner. All mounts must be released before restoring any Git blocks.
 pub fn recover(
@@ -127,8 +128,10 @@ pub fn unmount(
     cancel: &Cancellation,
 ) -> Result<()> {
     // Snapshot recovery records before the owner removes them during its clean stop.
-    let targets = targets(store, selection, worktrees, cancel)?;
+    let state = store.read(&selection.root, &selection.project)?;
     stop_registered(store, &selection.root, &selection.project, confirm, cancel)?;
+    // A dead mount cannot be listed before its recovery.
+    let targets = targets(state, selection, worktrees, cancel)?;
     let errors = targets
         .into_iter()
         .filter_map(|target| mounts::unmount(&target, confirm, cancel).err())

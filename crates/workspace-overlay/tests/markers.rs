@@ -155,3 +155,63 @@ fn repeated_custom_delimiters_follow_section_order_and_size_matches_render() {
         .is_err()
     );
 }
+
+#[test]
+fn markers_keep_their_overlay_but_accept_another_path_and_line_ending() {
+    let markers = Markers::new(&[]).unwrap();
+    let rule = markers.find(std::path::Path::new("AGENTS.md")).unwrap();
+    let parts = |prefix: &str| {
+        vec![
+            Section::new(0, "project", "AGENTS.md", b"base\n"),
+            Section::new(1, "work", format!("{prefix}work/AGENTS.md"), b"one\n"),
+            Section::new(
+                2,
+                "workspace",
+                format!("{prefix}workspace/AGENTS.md"),
+                b"two\n",
+            ),
+        ]
+    };
+    let main = parts("../.ai/");
+    let expected = vec![
+        (0, b"base\n".to_vec()),
+        (1, b"one\n".to_vec()),
+        (2, b"two\n".to_vec()),
+    ];
+    // A document copied from a worktree carries that worktree's paths.
+    let copied = rule.render(&parts("../../../.ai/")).unwrap();
+    assert_eq!(rule.parse(&copied, &main).unwrap(), expected);
+    let windows = String::from_utf8(rule.render(&main).unwrap())
+        .unwrap()
+        .replace('\n', "\r\n");
+    assert_eq!(
+        rule.parse(windows.as_bytes(), &main).unwrap()[2].1,
+        b"two\r\n"
+    );
+    // One overlay's name starting another's does not make them the same.
+    let swapped = String::from_utf8(rule.render(&main).unwrap())
+        .unwrap()
+        .replace("OVERLAY: work (", "OVERLAY: workspace (");
+    assert!(rule.parse(swapped.as_bytes(), &main).is_err());
+    let damaged = String::from_utf8(rule.render(&main).unwrap())
+        .unwrap()
+        .replacen(") -->", ")", 1);
+    assert!(rule.parse(damaged.as_bytes(), &main).is_err());
+}
+
+#[test]
+fn a_template_without_a_name_is_told_apart_by_its_path() {
+    let markers = Markers::new(&[MarkerRule {
+        glob: "*.txt".into(),
+        start: "> {path}".into(),
+        end: "< {path}".into(),
+    }])
+    .unwrap();
+    let rule = markers.find(std::path::Path::new("a.txt")).unwrap();
+    let parts = vec![
+        Section::new(0, "project", "a.txt", b""),
+        Section::new(1, "one", "../one/a.txt", b"> quoted\n"),
+    ];
+    let rendered = rule.render(&parts).unwrap();
+    assert_eq!(rule.parse(&rendered, &parts).unwrap()[1].1, b"> quoted\n");
+}

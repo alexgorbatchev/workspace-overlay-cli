@@ -2,35 +2,6 @@
 use crate::{file::OpenFile, view::errno};
 use std::{io, os::fd::AsRawFd};
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Lock {
-    pub start: u64,
-    pub end: u64,
-    pub typ: i32,
-    pub pid: u32,
-}
-impl Lock {
-    fn native(self) -> io::Result<libc::flock> {
-        if self.start > i64::MAX as u64
-            || self.end < self.start
-            || ![libc::F_RDLCK, libc::F_WRLCK, libc::F_UNLCK].contains(&self.typ)
-        {
-            return Err(errno(libc::EINVAL));
-        }
-        let length = if self.end == u64::MAX || self.end == i64::MAX as u64 {
-            0
-        } else {
-            i64::try_from(self.end - self.start + 1).map_err(|_| errno(libc::EOVERFLOW))?
-        };
-        Ok(libc::flock {
-            l_type: self.typ as i16,
-            l_whence: libc::SEEK_SET as i16,
-            l_start: self.start as i64,
-            l_len: length,
-            l_pid: 0,
-        })
-    }
-}
 impl OpenFile {
     fn native_operation<T>(
         &self,
@@ -42,6 +13,16 @@ impl OpenFile {
         self.native(operation)
     }
     pub(crate) fn seek(&self, offset: i64, whence: i32) -> io::Result<i64> {
+        if self.direct_io() {
+            // Merged content is held in memory and has no holes.
+            let size = self.metadata()?.size as i64;
+            return match whence {
+                _ if offset < 0 || offset >= size => Err(errno(libc::ENXIO)),
+                libc::SEEK_DATA => Ok(offset),
+                libc::SEEK_HOLE => Ok(size),
+                _ => Err(errno(libc::EINVAL)),
+            };
+        }
         self.native_operation(|file| {
             // SAFETY: the read guard in native_operation retains this descriptor.
             let result = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
@@ -64,43 +45,22 @@ impl OpenFile {
             }
         })
     }
-    pub(crate) fn get_lock(&self, requested: Lock) -> io::Result<Lock> {
-        self.native_operation(|file| {
-            let mut lock = requested.native()?;
-            // SAFETY: lock is a fully initialized flock writable for the syscall.
-            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Lock {
-                start: lock.l_start as u64,
-                end: if lock.l_len == 0 {
-                    i64::MAX as u64
-                } else {
-                    (lock.l_start + lock.l_len - 1) as u64
-                },
-                typ: i32::from(lock.l_type),
-                pid: lock.l_pid as u32,
-            })
-        })
-    }
-    /// Always nonblocking; the FUSE owner schedules blocking requests separately.
-    pub(crate) fn set_lock(&self, requested: Lock, flock: bool) -> io::Result<()> {
-        self.native_operation(|file| {
-            let result = if flock {
-                let operation = match requested.typ {
-                    libc::F_RDLCK => libc::LOCK_SH,
-                    libc::F_WRLCK => libc::LOCK_EX,
-                    libc::F_UNLCK => libc::LOCK_UN,
-                    _ => return Err(errno(libc::EINVAL)),
-                };
-                // SAFETY: this syscall borrows the retained descriptor.
-                unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) }
-            } else {
-                let lock = requested.native()?;
-                // SAFETY: lock is initialized and retained for the syscall.
-                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) }
-            };
-            if result < 0 {
+    /// Apply a whole-file lock to the open description without waiting; the
+    /// FUSE owner schedules blocking requests separately. A merged file locks
+    /// its final contribution, and an explanation stands for no file to lock.
+    pub(crate) fn lock(&self, typ: i32) -> io::Result<()> {
+        let operation = match typ {
+            libc::F_RDLCK => libc::LOCK_SH,
+            libc::F_WRLCK => libc::LOCK_EX,
+            libc::F_UNLCK => libc::LOCK_UN,
+            _ => return Err(errno(libc::EINVAL)),
+        };
+        if self.is_notice() {
+            return Ok(());
+        }
+        self.native(|file| {
+            // SAFETY: this syscall borrows the retained descriptor.
+            if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } < 0 {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())
@@ -129,7 +89,7 @@ impl OpenFile {
                 libc::FS_IOC32_GETVERSION,
                 libc::FS_IOC32_SETVERSION,
             ]
-            .contains(&(command as libc::c_ulong))
+            .contains(&(command as libc::Ioctl))
             {
                 return Err(errno(libc::ENOTTY));
             }
@@ -159,7 +119,7 @@ impl OpenFile {
             let result = unsafe {
                 libc::ioctl(
                     file.as_raw_fd(),
-                    command as libc::c_ulong,
+                    command as libc::Ioctl,
                     buffer.as_mut_ptr(),
                 )
             };

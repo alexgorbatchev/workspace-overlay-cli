@@ -88,6 +88,35 @@ impl<R: AsFd> Read for SignalInput<R> {
     }
 }
 
+const HEADER: [&str; 3] = ["PID", "Command", "Directory"];
+/// The borders and padding around the columns.
+const FRAME: usize = 10;
+/// How many lines one process can take.
+const ROW_LINES: usize = 5;
+
+/// The first lines of a text, marked when more follow.
+fn lines(text: &str) -> String {
+    let all: Vec<_> = text.lines().collect();
+    if all.len() <= ROW_LINES {
+        return all.join("\n");
+    }
+    all[..ROW_LINES].join("\n") + "…"
+}
+/// Cut every line to the width of its column, so that none wraps.
+fn fit(text: &str, width: usize) -> String {
+    text.lines()
+        .map(|line| {
+            if line.chars().count() <= width {
+                return line.to_owned();
+            }
+            let mut cut: String = line.chars().take(width.saturating_sub(1)).collect();
+            cut.push('…');
+            cut
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn ask(
     target: &Path,
     holders: &[Process],
@@ -104,23 +133,49 @@ pub fn ask(
     table
         .set_content_arrangement(ContentArrangement::Dynamic)
         .use_stderr()
-        .set_header(["PID", "Command", "Directory"]);
+        .set_header(HEADER);
     if let Ok(width) = u16::try_from(width)
         && width > 0
     {
         table.set_width(width);
     }
-    for process in holders {
+    let rows: Vec<_> = holders
+        .iter()
+        .map(|process| {
+            [
+                process.pid.to_string(),
+                lines(&display_message(&process.command.to_string_lossy())),
+                lines(
+                    &process
+                        .directory
+                        .as_deref()
+                        .map(display_path)
+                        .unwrap_or_default(),
+                ),
+            ]
+        })
+        .collect();
+    let [pid, command, directory] = std::array::from_fn(|column| {
+        rows.iter()
+            .flat_map(|row| row[column].lines())
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or_default()
+            .max(HEADER[column].len())
+    });
+    let room = match width {
+        0 => usize::MAX,
+        width => width.saturating_sub(FRAME + pid),
+    };
+    let directory = directory.min(room.saturating_sub(command.min(room / 2)));
+    let command = command.min(room.saturating_sub(directory));
+    for [pid, commands, directories] in rows {
         let mut row = Row::from(vec![
-            process.pid.to_string(),
-            display_message(&process.command.to_string_lossy()),
-            process
-                .directory
-                .as_deref()
-                .map(display_path)
-                .unwrap_or_default(),
+            pid,
+            fit(&commands, command),
+            fit(&directories, directory),
         ]);
-        row.max_height(1);
+        row.max_height(ROW_LINES);
         table.add_row(row);
     }
     writeln!(output, "{table}")?;

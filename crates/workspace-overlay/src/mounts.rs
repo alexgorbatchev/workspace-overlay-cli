@@ -1,6 +1,6 @@
 //! Mount-table inspection in an owned subprocess, avoiding serving-process recursion.
 use crate::{
-    Cancellation, Error, Result,
+    Cancellation, Error, Result, display,
     holders::{self, Process},
     subprocess,
 };
@@ -49,7 +49,10 @@ fn selected_type(path: &Path, selector: &str, cancel: &Cancellation) -> Result<O
             selector,
         ])
         .arg(&path);
-    let data = query(&mut command, cancel)?;
+    let data = query(&mut command, cancel).map_err(|error| match error {
+        Error::Cancelled => error,
+        error => error.context(format!("inspect mount {}", display(&path))),
+    })?;
     let data = data.trim_ascii();
     if data.is_empty() {
         Ok(None)
@@ -136,7 +139,7 @@ pub struct BusyError {
 }
 impl std::fmt::Display for BusyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}; {} is in use by:", self.error, self.target.display())?;
+        write!(f, "{}; {} is in use by:", self.error, display(&self.target))?;
         for process in &self.holders {
             write!(
                 f,
@@ -145,7 +148,7 @@ impl std::fmt::Display for BusyError {
                 process.command.to_string_lossy()
             )?;
             if let Some(path) = &process.directory {
-                write!(f, " (in {})", path.display())?;
+                write!(f, " (in {})", display(path))?;
             }
         }
         Ok(())
@@ -168,6 +171,12 @@ pub(crate) fn release(
     };
     let found = match holders::find(target, cancel) {
         Ok(found) => found,
+        Err(error) if error.missing_program() => {
+            return Err(Error::Invalid(format!(
+                "{failure}; install fuser to see which processes use {}",
+                display(target)
+            )));
+        }
         Err(error) => return crate::failures(vec![failure, error]),
     };
     if found.is_empty() {
@@ -194,7 +203,7 @@ pub fn unmount(target: &Path, confirm: Option<&Confirm<'_>>, cancel: &Cancellati
         Some(kind) if kind != OsStr::new(FILESYSTEM_TYPE) => {
             return Err(Error::Invalid(format!(
                 "refusing to unmount {}: filesystem is {}",
-                target.display(),
+                display(target),
                 kind.to_string_lossy()
             )));
         }
@@ -204,6 +213,11 @@ pub fn unmount(target: &Path, confirm: Option<&Confirm<'_>>, cancel: &Cancellati
     release(&target, confirm, cancel, || {
         let mut command = Command::new("fusermount3");
         command.args(["-u", "--"]).arg(&target);
-        subprocess::output(&mut command, cancel).map(|_| ())
+        subprocess::output(&mut command, cancel)
+            .map(|_| ())
+            .map_err(|error| match error {
+                Error::Cancelled => error,
+                error => error.context(format!("unmount {}", display(&target))),
+            })
     })
 }

@@ -2,14 +2,16 @@
 use crate::{
     Cancellation,
     attributes::Change,
-    file::{Lock, OpenFile, attributes},
+    file::{Found, OpenFile, attributes},
+    metadata::TTL,
+    nodes::Nodes,
     view::{View, errno},
 };
 use cap_std::fs::{Dir, FileTypeExt};
 use fuser::*;
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{HashMap, VecDeque},
     ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
@@ -20,9 +22,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-struct Node {
-    paths: BTreeSet<PathBuf>,
-    lookups: u64,
+/// The kernel's mark of a whole-file lock request.
+const FUSE_LK_FLOCK: u32 = 1;
+/// Names are enumerated without inode numbers, which a lookup supplies. Zero
+/// would mark an entry that some readers skip.
+const UNKNOWN_INODE: u64 = 0xffff_ffff;
+/// Interrupts remembered because their request was not waiting yet.
+const EARLY_INTERRUPTS: usize = 64;
+
+/// Lock requests waiting for another holder, by request.
+#[derive(Default)]
+struct Waiting {
+    locks: HashMap<u64, Cancellation>,
+    early: VecDeque<u64>,
 }
 struct Directory {
     entries: Vec<(OsString, FileType)>,
@@ -33,17 +45,19 @@ struct Directory {
 pub(crate) struct Counts {
     pub(crate) lookups: AtomicU64,
     pub(crate) attrs: AtomicU64,
+    pub(crate) reads: AtomicU64,
 }
 pub(crate) struct Filesystem {
     #[cfg(test)]
     pub(crate) counts: Arc<Counts>,
     pub(crate) cache: Arc<crate::metadata::Cache>,
     view: Arc<View>,
-    nodes: Mutex<HashMap<u64, Node>>,
+    nodes: Arc<Nodes>,
     files: Mutex<HashMap<u64, Arc<OpenFile>>>,
     directories: Mutex<HashMap<u64, Arc<Directory>>>,
     next: AtomicU64,
     cancelled: Cancellation,
+    waiting: Arc<Mutex<Waiting>>,
     lock_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 fn kind(value: cap_std::fs::FileType) -> FileType {
@@ -71,35 +85,28 @@ fn empty(reply: ReplyEmpty, result: io::Result<()>) {
 }
 impl Filesystem {
     pub(crate) fn new(view: Arc<View>) -> io::Result<Self> {
-        let cache =
-            Arc::new(crate::metadata::Cache::new(Arc::downgrade(&view)).map_err(io::Error::other)?);
+        let nodes = Arc::new(Nodes::new());
+        let cache = Arc::new(
+            crate::metadata::Cache::new(Arc::downgrade(&view), nodes.clone())
+                .map_err(io::Error::other)?,
+        );
         *view.cache.write() = Arc::downgrade(&cache);
         Ok(Self {
             #[cfg(test)]
             counts: Arc::new(Counts::default()),
             cache,
             view,
-            nodes: Mutex::new(HashMap::from([(
-                1,
-                Node {
-                    paths: BTreeSet::from([PathBuf::from(".")]),
-                    lookups: 1,
-                },
-            )])),
+            nodes,
             files: Mutex::new(HashMap::new()),
             directories: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             cancelled: Cancellation::default(),
+            waiting: Arc::default(),
             lock_workers: Mutex::new(Vec::new()),
         })
     }
     fn path(&self, ino: INodeNo) -> io::Result<PathBuf> {
-        self.nodes
-            .lock()
-            .get(&ino.0)
-            .and_then(|node| node.paths.first())
-            .cloned()
-            .ok_or_else(|| errno(libc::ENOENT))
+        self.nodes.path(ino.0).ok_or_else(|| errno(libc::ENOENT))
     }
     fn child(&self, parent: INodeNo, name: &OsStr) -> io::Result<PathBuf> {
         if name == OsStr::new(".")
@@ -108,19 +115,18 @@ impl Filesystem {
         {
             return Err(errno(libc::EINVAL));
         }
-        Ok(self.path(parent)?.join(name))
+        let parent = self.path(parent)?;
+        Ok(if parent == Path::new(".") {
+            PathBuf::from(name)
+        } else {
+            parent.join(name)
+        })
     }
     fn register(&self, path: PathBuf, mut attr: FileAttr) -> FileAttr {
         if path == Path::new(".") {
             attr.ino = INodeNo(1);
         }
-        let mut nodes = self.nodes.lock();
-        let node = nodes.entry(attr.ino.0).or_insert_with(|| Node {
-            paths: BTreeSet::new(),
-            lookups: 0,
-        });
-        node.paths.insert(path);
-        node.lookups += 1;
+        self.nodes.register(&path, attr.ino.0);
         attr
     }
     fn entry(&self, path: PathBuf, pid: u32) -> io::Result<FileAttr> {
@@ -144,27 +150,8 @@ impl Filesystem {
         self.files.lock().insert(id, file);
         (FileHandle(id), flags)
     }
-    fn removed(&self, path: &Path) {
-        for node in self.nodes.lock().values_mut() {
-            node.paths.remove(path);
-        }
-    }
     fn moved(&self, source: &Path, destination: &Path) {
-        let mut nodes = self.nodes.lock();
-        for node in nodes.values_mut() {
-            let old: Vec<_> = node
-                .paths
-                .iter()
-                .filter(|p| p.starts_with(source))
-                .cloned()
-                .collect();
-            node.paths.retain(|path| !path.starts_with(destination));
-            for path in old {
-                node.paths.remove(&path);
-                node.paths
-                    .insert(destination.join(path.strip_prefix(source).expect("filtered prefix")));
-            }
-        }
+        self.nodes.moved(source, destination);
         for file in self.files.lock().values() {
             let mut path = file.path.write();
             if let Ok(tail) = path.strip_prefix(source) {
@@ -172,26 +159,109 @@ impl Filesystem {
             }
         }
     }
-    fn attr(&self, ino: INodeNo, fh: Option<FileHandle>, pid: u32) -> io::Result<FileAttr> {
-        if let Ok(path) = self.path(ino) {
-            let path = crate::view::relative(&path)?;
-            if matches!(path.to_str(), Some("." | ".git" | ".git/info/exclude")) {
-                self.view.refresh_exclude().map_err(|_| errno(libc::EIO))?;
-            }
-        }
-        let mut attr = if let Some(fh) = fh {
-            if let Some(file) = self.files.lock().get(&fh.0).cloned() {
+    /// An open file of an inode that no path names any more.
+    fn unlinked(&self, ino: INodeNo) -> Option<Arc<OpenFile>> {
+        self.files
+            .lock()
+            .values()
+            .find(|file| file.ino() == ino.0)
+            .cloned()
+    }
+    fn attr(
+        &self,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+        pid: u32,
+    ) -> io::Result<(FileAttr, Duration)> {
+        if let Some(fh) = fh {
+            let mut attr = if let Some(file) = self.files.lock().get(&fh.0).cloned() {
                 file.metadata()?
             } else if let Some(dir) = self.directories.lock().get(&fh.0).cloned() {
                 attributes(&dir.backing.dir_metadata()?, ino.0)
             } else {
                 return Err(errno(libc::EBADF));
-            }
-        } else {
-            self.view.metadata(&self.path(ino)?, pid)?
+            };
+            attr.ino = ino;
+            return Ok((attr, Duration::ZERO));
+        }
+        let Ok(path) = self.path(ino) else {
+            // The kernel can omit the handle of a descriptor stat.
+            let mut attr = self
+                .unlinked(ino)
+                .ok_or_else(|| errno(libc::ENOENT))?
+                .metadata()?;
+            attr.ino = ino;
+            return Ok((attr, Duration::ZERO));
         };
+        self.refresh_for_git(&path)?;
+        // Arm the watch before reading attributes, so a change meanwhile cannot
+        // leave an already stale result cached without a notification.
+        let watched = self.watch_attributes(ino, &path);
+        let Found { mut attr, project } = self.view.find(&path, pid)?;
         attr.ino = ino;
-        Ok(attr)
+        let cacheable = project
+            && match watched {
+                Some(kind) => attr.kind == kind,
+                None => false,
+            };
+        Ok((attr, if cacheable { TTL } else { Duration::ZERO }))
+    }
+    /// Git inspects its metadata before loading exclusions and enumerating.
+    fn refresh_for_git(&self, path: &Path) -> io::Result<()> {
+        if matches!(path.to_str(), Some("." | ".git" | ".git/info/exclude")) {
+            self.view.refresh_exclude().map_err(|error| {
+                log::warn!("refresh Git exclusions: {error}");
+                errno(libc::EIO)
+            })?;
+        }
+        Ok(())
+    }
+    /// Cover a path's attributes, returning the type they were covered for.
+    fn watch_attributes(&self, ino: INodeNo, path: &Path) -> Option<FileType> {
+        if !self.view.project_namespace(path) {
+            return None;
+        }
+        let info = self.view.layers[0].root.symlink_metadata(path).ok()?;
+        if info.is_dir() {
+            // A parent watch misses changes inside a directory that alter its
+            // size, timestamps and link count.
+            return self
+                .cache
+                .watch(&self.view, ino.0, path, None)
+                .then_some(FileType::Directory);
+        }
+        if !info.is_file() {
+            return None;
+        }
+        let (parent_ino, parent) = self.parent(path)?;
+        self.cache
+            .watch(&self.view, parent_ino, parent, path.file_name())
+            .then_some(FileType::RegularFile)
+    }
+    fn parent<'path>(&self, path: &'path Path) -> Option<(u64, &'path Path)> {
+        path.file_name()?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Some((self.nodes.at(parent)?, parent))
+    }
+    /// Offer reuse of the kernel's pages of an unchanged project file, checked
+    /// anew on every open.
+    fn keeps_data(&self, ino: INodeNo, file: &OpenFile) -> bool {
+        let version = (file.ino() == ino.0)
+            .then(|| file.project_version(&self.view))
+            .flatten();
+        if let Some(version) = version
+            && let path = file.path.read().clone()
+            && let Some((parent_ino, parent)) = self.parent(&path)
+            && let Some(name) = path.file_name()
+            && self.cache.watch_data(&self.view, parent_ino, parent, name)
+        {
+            return self.nodes.cache_data(ino.0, version);
+        }
+        self.nodes.drop_version(ino.0);
+        false
     }
     fn entry_reply(&self, reply: ReplyEntry, result: io::Result<FileAttr>) {
         match result {
@@ -199,107 +269,72 @@ impl Filesystem {
             Err(error) => reply.error(error.into()),
         }
     }
-    fn attr_ttl(&self, ino: INodeNo, attr: &FileAttr) -> Duration {
-        if attr.kind != FileType::RegularFile {
-            return Duration::ZERO;
-        }
-        let Ok(path) = self.path(ino) else {
-            return Duration::ZERO;
-        };
-        let Some(name) = path.file_name() else {
-            return Duration::ZERO;
-        };
-        if !self.view.project_namespace(&path) {
-            return Duration::ZERO;
-        }
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let nodes = self.nodes.lock();
-        let Some(parent_ino) = nodes
-            .iter()
-            .find_map(|(ino, node)| node.paths.contains(parent).then_some(*ino))
-        else {
-            return Duration::ZERO;
-        };
-        self.cache
-            .remember(&self.view, parent_ino, parent, name, Some(ino.0))
-    }
 }
 impl fuser::Filesystem for Filesystem {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let supported =
-            config.capabilities() & (InitFlags::FUSE_POSIX_LOCKS | InitFlags::FUSE_FLOCK_LOCKS);
+        // Record locks stay with the kernel, which knows their owning process.
+        let wanted = InitFlags::FUSE_FLOCK_LOCKS
+            | InitFlags::FUSE_AUTO_INVAL_DATA
+            | InitFlags::FUSE_PARALLEL_DIROPS;
+        let supported = config.capabilities() & wanted;
         config
             .add_capabilities(supported)
-            .map_err(|flags| io::Error::other(format!("unsupported lock capabilities: {flags:?}")))
+            .map_err(|flags| io::Error::other(format!("unsupported capabilities: {flags:?}")))
     }
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         #[cfg(test)]
         self.counts.lookups.fetch_add(1, Ordering::Relaxed);
-        let parent_path = self.path(parent);
-        // Install the backing watch before metadata resolution. A change during
-        // lookup must not fall into an unwatched interval before publication.
-        let watched = parent_path.as_ref().map_or(Duration::ZERO, |path| {
-            self.cache.remember(&self.view, parent.0, path, name, None)
-        });
-        let result = self.child(parent, name).and_then(|path| {
-            if parent.0 == 1 || path.starts_with(".git") {
-                self.view.refresh_exclude().map_err(io::Error::other)?;
+        let result = (|| {
+            let path = self.child(parent, name)?;
+            self.refresh_for_git(&path)?;
+            let parent_path = self.path(parent)?;
+            // Install the backing watch before metadata resolution. A change
+            // during lookup must not fall into an unwatched interval.
+            let watched = self
+                .cache
+                .watch(&self.view, parent.0, &parent_path, Some(name));
+            Ok::<_, io::Error>((path, watched))
+        })();
+        let (path, watched) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                reply.error(error.into());
+                return;
             }
-            let project = self.view.layers[0].root.symlink_metadata(&path).is_ok();
-            let invariant = self.view.project_namespace(&path);
-            self.entry(path, req.pid())
-                .map(|attr| (attr, project, invariant))
-        });
-        match result {
-            Ok((attr, project, invariant)) => {
-                let tracked = parent_path.as_ref().map_or(Duration::ZERO, |path| {
-                    self.cache
-                        .remember(&self.view, parent.0, path, name, Some(attr.ino.0))
-                });
-                let ttl = if project { tracked } else { Duration::ZERO };
-                let attr_ttl = if invariant && attr.kind == FileType::RegularFile {
-                    ttl
+        };
+        match self.view.find(&path, req.pid()) {
+            Ok(Found { attr, project }) => {
+                let invariant =
+                    attr.kind == FileType::RegularFile && self.view.project_namespace(&path);
+                let attr = self.register(path, attr);
+                // Both callers see an entry when the project contributes, even
+                // when its attributes differ. Overlay-only entries do not.
+                let ttl = if watched && project {
+                    TTL
                 } else {
                     Duration::ZERO
                 };
+                let attr_ttl = if invariant { ttl } else { Duration::ZERO };
                 reply.entry_with_ttls(&attr_ttl, &ttl, &attr, Generation(0));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let invariant = self
-                    .child(parent, name)
-                    .is_ok_and(|path| self.view.project_namespace(&path));
-                if watched.is_zero() || !invariant {
-                    reply.error(Errno::ENOENT);
+                if watched && self.view.project_namespace(&path) {
+                    reply.negative(&TTL);
                 } else {
-                    reply.negative(&watched);
+                    reply.error(Errno::ENOENT);
                 }
             }
             Err(error) => reply.error(error.into()),
         }
     }
     fn forget(&self, _: &Request, ino: INodeNo, count: u64) {
-        if ino.0 == 1 {
-            return;
-        }
-        let mut nodes = self.nodes.lock();
-        if let Some(node) = nodes.get_mut(&ino.0) {
-            node.lookups = node.lookups.saturating_sub(count);
-            if node.lookups == 0 {
-                nodes.remove(&ino.0);
-            }
-        }
+        self.nodes.forget(ino.0, count);
     }
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         #[cfg(test)]
         self.counts.attrs.fetch_add(1, Ordering::Relaxed);
         match self.attr(ino, fh, req.pid()) {
-            Ok(attr) => {
-                let ttl = self.attr_ttl(ino, &attr);
-                reply.attr(&ttl, &attr)
-            }
+            Ok((attr, ttl)) => reply.attr(&ttl, &attr),
             Err(error) => reply.error(error.into()),
         }
     }
@@ -336,8 +371,13 @@ impl fuser::Filesystem for Filesystem {
         let result = if let Some(fh) = fh {
             self.file(fh).and_then(|file| file.set_attributes(&change))
         } else {
-            self.path(ino)
-                .and_then(|path| self.view.set_attributes(&path, &change, req.pid()))
+            match self.path(ino) {
+                Ok(path) => self.view.set_attributes(&path, &change, req.pid()),
+                Err(error) => self
+                    .unlinked(ino)
+                    .ok_or(error)
+                    .and_then(|file| file.set_attributes(&change)),
+            }
         };
         match result {
             Ok(mut attr) => {
@@ -391,7 +431,7 @@ impl fuser::Filesystem for Filesystem {
             (|| {
                 let path = self.child(parent, name)?;
                 self.view.unlink(&path)?;
-                self.removed(&path);
+                self.nodes.removed(&path);
                 Ok(())
             })(),
         )
@@ -402,7 +442,7 @@ impl fuser::Filesystem for Filesystem {
             (|| {
                 let path = self.child(parent, name)?;
                 self.view.rmdir(&path)?;
-                self.removed(&path);
+                self.nodes.removed(&path);
                 Ok(())
             })(),
         )
@@ -450,7 +490,11 @@ impl fuser::Filesystem for Filesystem {
             .and_then(|path| self.view.open_file(&path, flags.0, req.pid()))
         {
             Ok(file) => {
-                let (handle, flags) = self.handle(file);
+                let keep = !file.direct_io() && self.keeps_data(ino, &file);
+                let (handle, mut flags) = self.handle(file);
+                if keep {
+                    flags |= FopenFlags::FOPEN_KEEP_CACHE;
+                }
                 reply.opened(handle, flags)
             }
             Err(error) => reply.error(error.into()),
@@ -472,6 +516,7 @@ impl fuser::Filesystem for Filesystem {
                 .view
                 .create_file(&path, flags, mode & !umask, req.pid())?;
             let attr = self.register(path, file.metadata()?);
+            self.nodes.drop_version(attr.ino.0);
             let (handle, flags) = self.handle(file);
             Ok::<_, io::Error>((attr, handle, flags))
         })();
@@ -493,6 +538,8 @@ impl fuser::Filesystem for Filesystem {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        #[cfg(test)]
+        self.counts.reads.fetch_add(1, Ordering::Relaxed);
         match self
             .file(fh)
             .and_then(|file| file.read(offset, size as usize))
@@ -504,7 +551,7 @@ impl fuser::Filesystem for Filesystem {
     fn write(
         &self,
         _: &Request,
-        ino: INodeNo,
+        _: INodeNo,
         fh: FileHandle,
         offset: u64,
         data: &[u8],
@@ -514,10 +561,7 @@ impl fuser::Filesystem for Filesystem {
         reply: ReplyWrite,
     ) {
         match self.file(fh).and_then(|file| file.write(offset, data)) {
-            Ok(count) => {
-                self.cache.attribute(ino.0);
-                reply.written(count as u32)
-            }
+            Ok(count) => reply.written(count as u32),
             Err(error) => reply.error(error.into()),
         }
     }
@@ -548,21 +592,20 @@ impl fuser::Filesystem for Filesystem {
     }
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let result = (|| {
-            self.view.refresh_exclude().map_err(|_| errno(libc::EIO))?;
+            self.view.refresh_exclude().map_err(|error| {
+                log::warn!("refresh Git exclusions: {error}");
+                errno(libc::EIO)
+            })?;
             let path = self.path(ino)?;
             let parts = self.view.resolve(&path)?;
             let part = parts.last().expect("nonempty resolution");
             let backing = self.view.layers[part.layer].root.open_dir(&path)?;
-            let mut entries = vec![
-                (OsString::from("."), FileType::Directory),
-                (OsString::from(".."), FileType::Directory),
-            ];
-            entries.extend(
-                self.view
-                    .entries(&path)?
-                    .into_iter()
-                    .map(|entry| (entry.name, kind(entry.kind))),
-            );
+            let entries = self
+                .view
+                .entries(&path)?
+                .into_iter()
+                .map(|entry| (entry.name, kind(entry.kind)))
+                .collect();
             let handle = self.next.fetch_add(1, Ordering::Relaxed);
             self.directories
                 .lock()
@@ -577,7 +620,7 @@ impl fuser::Filesystem for Filesystem {
     fn readdir(
         &self,
         _: &Request,
-        ino: INodeNo,
+        _: INodeNo,
         fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
@@ -592,12 +635,7 @@ impl fuser::Filesystem for Filesystem {
             .enumerate()
             .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         {
-            if reply.add(
-                if index == 0 { ino } else { INodeNo(0) },
-                index as u64 + 1,
-                *kind,
-                name,
-            ) {
+            if reply.add(INodeNo(UNKNOWN_INODE), index as u64 + 1, *kind, name) {
                 break;
             }
         }
@@ -655,45 +693,49 @@ impl fuser::Filesystem for Filesystem {
             Err(error) => reply.error(Errno::from_i32(error.raw_os_error())),
         }
     }
-    fn getlk(
+    fn setxattr(
         &self,
         _: &Request,
         _: INodeNo,
-        fh: FileHandle,
-        _: LockOwner,
-        start: u64,
-        end: u64,
-        typ: i32,
-        pid: u32,
-        reply: ReplyLock,
+        _: &OsStr,
+        _: &[u8],
+        _: i32,
+        _: u32,
+        reply: ReplyEmpty,
     ) {
-        match self.file(fh).and_then(|file| {
-            file.get_lock(Lock {
-                start,
-                end,
-                typ,
-                pid,
-            })
-        }) {
-            Ok(lock) => reply.locked(lock.start, lock.end, lock.typ, lock.pid),
-            Err(error) => reply.error(error.into()),
+        reply.error(Errno::NO_XATTR);
+    }
+    fn getxattr(&self, _: &Request, _: INodeNo, _: &OsStr, _: u32, reply: ReplyXattr) {
+        reply.error(Errno::NO_XATTR);
+    }
+    fn listxattr(&self, _: &Request, _: INodeNo, size: u32, reply: ReplyXattr) {
+        if size == 0 {
+            reply.size(0);
+        } else {
+            reply.data(&[]);
         }
+    }
+    fn removexattr(&self, _: &Request, _: INodeNo, _: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::NO_XATTR);
+    }
+    fn mknod(&self, _: &Request, _: INodeNo, _: &OsStr, _: u32, _: u32, _: u32, reply: ReplyEntry) {
+        reply.error(Errno::ENOTSUP);
     }
     fn setlk(
         &self,
-        _: &Request,
+        req: &Request,
         _: INodeNo,
         fh: FileHandle,
         _: LockOwner,
-        start: u64,
-        end: u64,
+        _: u64,
+        _: u64,
         typ: i32,
-        pid: u32,
+        _: u32,
         sleep: bool,
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        if flags & !1 != 0 {
+        if flags != FUSE_LK_FLOCK {
             reply.error(Errno::EINVAL);
             return;
         }
@@ -704,58 +746,71 @@ impl fuser::Filesystem for Filesystem {
                 return;
             }
         };
-        let requested = Lock {
-            start,
-            end,
-            typ,
-            pid,
-        };
-        let flock = flags & 1 != 0;
-        if !sleep {
-            empty(reply, file.set_lock(requested, flock));
+        let blocked = |result: &io::Result<()>| matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock);
+        let result = file.lock(typ);
+        if !sleep || !blocked(&result) {
+            empty(reply, result);
             return;
         }
-        // A blocked lock must not occupy the FUSE dispatcher that processes
-        // the matching unlock. All workers are cancelled and joined on teardown.
-        let cancelled = self.cancelled.clone();
+        let request = req.unique().0;
+        let cancelled = self.cancelled.child();
+        {
+            let mut waiting = self.waiting.lock();
+            if let Some(at) = waiting.early.iter().position(|early| *early == request) {
+                waiting.early.remove(at);
+                reply.error(Errno::EINTR);
+                return;
+            }
+            waiting.locks.insert(request, cancelled.clone());
+        }
+        // A blocked lock must not occupy a dispatcher that processes the
+        // matching unlock. All workers are cancelled and joined on teardown.
+        let waiting = self.waiting.clone();
         let worker = std::thread::Builder::new()
             .name("overlay-lock".into())
             .spawn(move || {
-                loop {
-                    if cancelled.is_cancelled() {
-                        reply.error(Errno::EINTR);
+                let mut result = file.lock(typ);
+                while blocked(&result) {
+                    if cancelled.wait(Duration::from_millis(10)) {
+                        result = Err(errno(libc::EINTR));
                         break;
                     }
-                    match file.set_lock(requested, flock) {
-                        Err(error)
-                            if matches!(
-                                error.raw_os_error(),
-                                Some(libc::EAGAIN | libc::EACCES)
-                            ) =>
-                        {
-                            cancelled.wait(Duration::from_millis(10));
-                        }
-                        result => {
-                            empty(reply, result);
-                            break;
-                        }
+                    result = file.lock(typ);
+                }
+                waiting.lock().locks.remove(&request);
+                empty(reply, result);
+            });
+        match worker {
+            Ok(worker) => {
+                let mut workers = self.lock_workers.lock();
+                let mut index = 0;
+                while index < workers.len() {
+                    if workers[index].is_finished() {
+                        // A completed reply has no remaining caller to report a panic to.
+                        let _ = workers.swap_remove(index).join();
+                    } else {
+                        index += 1;
                     }
                 }
-            });
-        // If thread creation fails, dropping its reply sends the native EIO.
-        if let Ok(worker) = worker {
-            let mut workers = self.lock_workers.lock();
-            let mut index = 0;
-            while index < workers.len() {
-                if workers[index].is_finished() {
-                    // A completed reply has no remaining caller to report a panic to.
-                    let _ = workers.swap_remove(index).join();
-                } else {
-                    index += 1;
-                }
+                workers.push(worker);
             }
-            workers.push(worker);
+            // Dropping its reply sent the native EIO.
+            Err(_) => {
+                self.waiting.lock().locks.remove(&request);
+            }
         }
+    }
+    fn interrupt(&self, _: &Request, unique: RequestId) {
+        let mut waiting = self.waiting.lock();
+        if let Some(lock) = waiting.locks.get(&unique.0) {
+            lock.cancel();
+            return;
+        }
+        // Another dispatcher may be about to make this request wait.
+        if waiting.early.len() >= EARLY_INTERRUPTS {
+            waiting.early.pop_front();
+        }
+        waiting.early.push_back(unique.0);
     }
     fn fallocate(
         &self,

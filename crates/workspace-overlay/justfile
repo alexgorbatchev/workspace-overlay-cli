@@ -11,7 +11,7 @@ test:
     cargo test --package workspace-overlay --doc --locked
 
 fmt:
-    cargo fmt --package workspace-overlay -- --check
+    cargo fmt --package workspace-overlay
 
 lint:
     cargo clippy --package workspace-overlay --all-targets --locked -- -D warnings
@@ -19,7 +19,7 @@ lint:
 coverage:
     cargo llvm-cov --package workspace-overlay --exclude-from-report workspace-overlay-cli --all-targets --locked --fail-under-lines 90
 
-check: fmt lint test coverage
+check: fmt-check lint test coverage
 
 fmt-check:
     cargo fmt --package workspace-overlay -- --check

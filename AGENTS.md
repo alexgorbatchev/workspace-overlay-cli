@@ -43,7 +43,7 @@ Linux CLI consumer of the internal `crates/workspace-overlay` package in this re
 
 ## Verification and boundaries
 
-- Runtime changes require corresponding test-file changes, failing-before/passing-after evidence, a genuine behavior-disable/restoration proof and at least 90% line coverage; scripts are excluded.
+- For executable behavior changes, add or update meaningful behavioral tests and apply the coverage scope and metrics in the `programming` skill. Record failing-before and passing-after evidence, including a demonstrated failure with the behavior temporarily disabled and exact restoration afterward.
 - Use the parent build slots and storage policy. Keep evidence in `.tmp/`, binaries in ignored `bin/`, and active incremental artifacts intact.
 - Do not force or lazily detach mounts, terminate unrelated processes, modify excluded dotfiles, or claim macOS runtime support.
 - Never: publish releases, tags, packages, or production deployments automatically without explicit user authorization.

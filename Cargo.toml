@@ -16,7 +16,7 @@ path = "src/fixture_main.rs"
 
 [dependencies]
 workspace-overlay = { path = "crates/workspace-overlay" }
-cli-command-kit = { git = "https://github.com/alexgorbatchev/cli-command-kit-rust.git", rev = "e0c4b362ee18003dca18530b37f2dbcb5fc0069b" }
+cli-command-kit = { git = "https://github.com/alexgorbatchev/cli-command-kit-rust.git", rev = "8f4941c04d0b34f94c000dad61c11c307380ea93" }
 signal-hook = "0.4.6"
 comfy-table = "8.0.1"
 thiserror = "2.0.18"

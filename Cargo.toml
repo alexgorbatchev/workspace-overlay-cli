@@ -16,17 +16,17 @@ path = "src/fixture_main.rs"
 
 [dependencies]
 workspace-overlay = { path = "crates/workspace-overlay" }
-cli-command-kit = { git = "https://github.com/alexgorbatchev/cli-command-kit-rust.git", rev = "8f4941c04d0b34f94c000dad61c11c307380ea93" }
+cli-command-kit = { git = "https://github.com/alexgorbatchev/cli-command-kit-rust.git", rev = "775644e5995526d56377c695bb55904b4fafdc0b" }
 signal-hook = "0.4.6"
 comfy-table = "8.0.1"
-thiserror = "2.0.18"
-rustix = { version = "1.1.6", features = ["event"] }
-env_logger = { version = "0.11.11", default-features = false }
-log = "0.4.34"
+thiserror = "2.0.24"
+rustix = { version = "1.1.7", features = ["event"] }
+env_logger = { version = "0.11.13", default-features = false }
+log = "0.4.35"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-libc = "0.2.190"
+libc = "0.2.192"
 
 
 [workspace]

@@ -137,13 +137,15 @@ fn native_directory_sync_and_filesystem_capacity_use_the_project_backing() {
     directory.sync_all().unwrap();
     directory.sync_data().unwrap();
     let observed = rustix::fs::fstatfs(&directory).unwrap();
-    assert_eq!(observed.f_bsize, expected.f_bsize);
-    assert_eq!(observed.f_blocks, expected.f_blocks);
-    assert_eq!(observed.f_files, expected.f_files);
-    assert_eq!(observed.f_namelen, expected.f_namelen);
-    assert!(observed.f_bavail > 0);
     drop(directory);
     mounted.unmount().unwrap();
+    assert_eq!(observed.f_bsize, expected.f_bsize);
+    assert_eq!(observed.f_blocks, expected.f_blocks);
+    assert_eq!(observed.f_frsize, expected.f_frsize);
+    assert_eq!(observed.f_namelen, expected.f_namelen);
+    assert!(observed.f_bavail > 0);
+    // XFS can change the reported inode capacity between these two queries.
+    assert!(observed.f_ffree > 0 && observed.f_ffree <= observed.f_files);
 }
 
 #[test]
